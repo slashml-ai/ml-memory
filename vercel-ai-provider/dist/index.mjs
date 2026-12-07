@@ -103,6 +103,7 @@ async function callSlashML(method, path, config = {}, options = {}) {
     };
     const orgId = config.org_id ?? config.orgId ?? getEnv("SLASHML_ORG_ID");
     const projectId = config.project_id ?? config.projectId ?? getEnv("SLASHML_PROJECT_ID");
+    const runId = config.run_id ?? config.runId ?? getEnv("SLASHML_RUN_ID");
     const callerAgent = config.caller_agent_id ??
         config.callerAgentId ??
         config.agent_id ??
@@ -112,6 +113,8 @@ async function callSlashML(method, path, config = {}, options = {}) {
         headers["X-SlashML-Org-Id"] = String(orgId);
     if (projectId)
         headers["X-SlashML-Project-Id"] = String(projectId);
+    if (runId)
+        headers["X-SlashML-Run-Id"] = String(runId);
     if (callerAgent)
         headers["X-SlashML-Agent-Id"] = String(callerAgent);
     const fetchFn = config.fetchImpl ?? globalThis.fetch;
@@ -183,7 +186,9 @@ export async function getMemories(promptOrConfig, maybeConfig) {
     const redactPolicy = config.redact_policy ?? config.redactPolicy ?? getEnv("SLASHML_REDACT_POLICY") ?? undefined;
     const redactScope = config.redact_scope ?? config.redactScope ?? getEnv("SLASHML_REDACT_SCOPE") ?? undefined;
     const appId = config.app_id ?? config.appId ?? undefined;
-    const runId = config.run_id ?? config.runId ?? undefined;
+    const runId = config.run_id ?? config.runId ?? getEnv("SLASHML_RUN_ID") ?? undefined;
+    const projectId = config.project_id ?? config.projectId ?? getEnv("SLASHML_PROJECT_ID") ?? undefined;
+    const inheritScopes = config.inherit_scopes ?? config.inheritScopes;
     const limit = config.top_k ?? config.limit ?? 5;
     if (query && query.length > 0) {
         const res = await callSlashML("POST", "/v1/memories/search", config, {
@@ -193,6 +198,8 @@ export async function getMemories(promptOrConfig, maybeConfig) {
                 agent_id: agentId ?? null,
                 app_id: appId ?? null,
                 run_id: runId ?? null,
+                ...(projectId ? { project_id: projectId } : {}),
+                ...(inheritScopes !== undefined ? { inherit_scopes: Boolean(inheritScopes) } : {}),
                 limit,
                 top_k: limit,
                 filters: config.filters ?? config.metadata ?? null,
@@ -216,6 +223,8 @@ export async function getMemories(promptOrConfig, maybeConfig) {
             agent_id: agentId,
             app_id: appId,
             run_id: runId,
+            ...(projectId ? { project_id: projectId } : {}),
+            ...(inheritScopes !== undefined ? { inherit_scopes: Boolean(inheritScopes) } : {}),
             limit: config.limit ?? 100,
             ...(redactPolicy !== undefined
                 ? {
@@ -492,6 +501,169 @@ export function createSlashML(providerSettings = {}) {
 /**
  * 100% 1:1 drop-in alias for `@mem0/vercel-ai-provider`'s `createMem0`.
  */
+export class SlashMLToolBlockedError extends Error {
+    toolName;
+    ruleIds;
+    constructor(toolName, message, ruleIds = []) {
+        super(message);
+        this.name = "SlashMLToolBlockedError";
+        this.toolName = toolName;
+        this.ruleIds = ruleIds;
+    }
+}
+/**
+ * 1-line runtime guardrail wrapper for Vercel AI SDK `generateText` / `streamText` tools.
+ */
+export function guardTools(tools, config = {}) {
+    const onBlock = config.onBlock ?? config.on_block ?? "return_error";
+    const failMode = String(config.failMode ?? config.fail_mode ?? "open").toLowerCase();
+    const redactOutputs = config.redactOutputs ?? config.redact_outputs ?? true;
+    const wrapFn = (fn, toolName) => {
+        return async (...args) => {
+            const first = args[0];
+            const toolInput = first && typeof first === "object" && !Array.isArray(first)
+                ? { ...first }
+                : args.length > 0
+                    ? { input: first }
+                    : {};
+            const callerAgentId = config.caller_agent_id ??
+                config.callerAgentId ??
+                config.agent_id ??
+                config.agentId ??
+                getEnv("SLASHML_AGENT_ID") ??
+                undefined;
+            const redactPolicy = config.redact_policy ?? config.redactPolicy ?? getEnv("SLASHML_REDACT_POLICY") ?? undefined;
+            let blocked = false;
+            let blockMessage = "";
+            let ruleIds = [];
+            try {
+                const res = await callSlashML("POST", "/v1/memory/intervene", { ...config, maxRetries: 0 }, {
+                    jsonBody: {
+                        hook_event_name: "PreToolUse",
+                        prompt: `${toolName} ${JSON.stringify(toolInput)}`,
+                        text: `${toolName} ${JSON.stringify(toolInput)}`,
+                        tool_name: toolName,
+                        tool_input: toolInput,
+                        user_id: config.user_id ?? config.userId ?? "default",
+                        ...(config.project_id ?? config.projectId ?? getEnv("SLASHML_PROJECT_ID")
+                            ? { project_id: config.project_id ?? config.projectId ?? getEnv("SLASHML_PROJECT_ID") }
+                            : {}),
+                        ...(config.run_id ?? config.runId ?? getEnv("SLASHML_RUN_ID")
+                            ? { run_id: config.run_id ?? config.runId ?? getEnv("SLASHML_RUN_ID") }
+                            : {}),
+                        strict_pretool_block: true,
+                        commit_writes: false,
+                        ...(callerAgentId ? { caller_agent_id: callerAgentId } : {}),
+                        ...(redactPolicy !== undefined ? { redact_policy: redactPolicy } : {}),
+                    },
+                });
+                const hookEnv = res.hook_output && typeof res.hook_output === "object"
+                    ? res.hook_output
+                    : res;
+                const hookOut = hookEnv.hookSpecificOutput && typeof hookEnv.hookSpecificOutput === "object"
+                    ? hookEnv.hookSpecificOutput
+                    : res.hookSpecificOutput && typeof res.hookSpecificOutput === "object"
+                        ? res.hookSpecificOutput
+                        : {};
+                if (String(res.action ?? res.decision ?? "").toUpperCase() === "BLOCK" ||
+                    String(res.intervention_severity ?? "").toUpperCase() === "BLOCK" ||
+                    String(hookOut.permissionDecision ?? "").toLowerCase() === "deny") {
+                    blocked = true;
+                    blockMessage =
+                        String(hookOut.permissionDecisionReason ?? "").trim() ||
+                            String(res.intervention_message ?? "").trim() ||
+                            String(res.whisper ?? "").trim() ||
+                            `[SLASHML GUARDRAIL BLOCK] Tool '${toolName}' blocked by active policy.`;
+                    if (!blockMessage.includes("[SLASHML GUARDRAIL BLOCK]")) {
+                        blockMessage = `[SLASHML GUARDRAIL BLOCK] ${blockMessage}`;
+                    }
+                    const rawIds = Array.isArray(res.violated_memory_ids)
+                        ? res.violated_memory_ids
+                        : Array.isArray(res.whispered_memory_ids)
+                            ? res.whispered_memory_ids
+                            : [];
+                    ruleIds = rawIds.map((x) => String(x)).filter(Boolean);
+                }
+            }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (msg.includes("(401)") || msg.includes("(403)") || failMode === "closed") {
+                    blocked = true;
+                    blockMessage = `[SLASHML GUARDRAIL BLOCK] ${msg}`;
+                }
+            }
+            if (blocked) {
+                if (onBlock === "raise") {
+                    throw new SlashMLToolBlockedError(toolName, blockMessage, ruleIds);
+                }
+                if (onBlock === "return_object") {
+                    return { error: blockMessage, blocked: true, ruleIds };
+                }
+                return blockMessage;
+            }
+            const output = await fn(...args);
+            if (!redactOutputs ||
+                output === null ||
+                output === undefined ||
+                typeof output === "boolean" ||
+                typeof output === "number" ||
+                redactPolicy === "off") {
+                return output;
+            }
+            const isObj = typeof output === "object";
+            const rawText = typeof output === "string" ? output : isObj ? JSON.stringify(output) : "";
+            if (!rawText.trim())
+                return output;
+            try {
+                const red = await redactMemory({ text: rawText, redactPolicy }, config);
+                const scrubbed = red.redacted_text;
+                if (typeof scrubbed !== "string" || scrubbed === rawText)
+                    return output;
+                if (isObj) {
+                    try {
+                        return JSON.parse(scrubbed);
+                    }
+                    catch {
+                        return scrubbed;
+                    }
+                }
+                return scrubbed;
+            }
+            catch {
+                return failMode === "closed" ? "[SLASHML REDACTION ERROR: OUTPUT WITHHELD]" : output;
+            }
+        };
+    };
+    if (typeof tools === "function") {
+        return wrapFn(tools, tools.name || "tool");
+    }
+    if (Array.isArray(tools)) {
+        return tools.map((item) => {
+            if (typeof item === "function")
+                return wrapFn(item, item.name || "tool");
+            if (item && typeof item === "object" && typeof item.execute === "function") {
+                return { ...item, execute: wrapFn(item.execute.bind(item), String(item.name || "tool")) };
+            }
+            return item;
+        });
+    }
+    if (tools && typeof tools === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(tools)) {
+            if (typeof v === "function") {
+                out[k] = wrapFn(v, k);
+            }
+            else if (v && typeof v === "object" && typeof v.execute === "function") {
+                out[k] = { ...v, execute: wrapFn(v.execute.bind(v), k) };
+            }
+            else {
+                out[k] = v;
+            }
+        }
+        return out;
+    }
+    return tools;
+}
 export const createMem0 = createSlashML;
 export const slashml = createSlashML();
 export const mem0 = slashml;

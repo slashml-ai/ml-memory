@@ -26,6 +26,8 @@ export interface VercelMemoryConfig {
     orgId?: string | null;
     project_id?: string | null;
     projectId?: string | null;
+    inherit_scopes?: boolean;
+    inheritScopes?: boolean;
     slashmlApiKey?: string;
     mem0ApiKey?: string;
     apiKey?: string;
@@ -206,6 +208,23 @@ export declare function createSlashML(providerSettings?: SlashMLProviderSettings
 /**
  * 100% 1:1 drop-in alias for `@mem0/vercel-ai-provider`'s `createMem0`.
  */
+export declare class SlashMLToolBlockedError extends Error {
+    readonly toolName: string;
+    readonly ruleIds: string[];
+    constructor(toolName: string, message: string, ruleIds?: string[]);
+}
+export interface VercelGuardToolsOptions extends VercelMemoryConfig {
+    redactOutputs?: boolean;
+    redact_outputs?: boolean;
+    onBlock?: "return_error" | "return_object" | "raise";
+    on_block?: "return_error" | "return_object" | "raise";
+    failMode?: "open" | "closed";
+    fail_mode?: "open" | "closed";
+}
+/**
+ * 1-line runtime guardrail wrapper for Vercel AI SDK `generateText` / `streamText` tools.
+ */
+export declare function guardTools<T>(tools: T, config?: VercelGuardToolsOptions): T;
 export declare const createMem0: typeof createSlashML;
 export declare const slashml: ((modelId: string, settings?: SlashMLProviderSettings) => SlashMLAILanguageModel) & {
     languageModel: (modelId: string, settings?: SlashMLProviderSettings) => SlashMLAILanguageModel;

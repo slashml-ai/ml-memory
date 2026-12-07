@@ -91,7 +91,33 @@ const triageProvider = createSlashML({
 });
 ```
 
----
+## Synchronous Tool Guardrails & Output Redaction (`guardTools`)
+
+Wrap any Vercel AI SDK tool map with `guardTools` to enforce `/ ml` policy checks before tool execution and redact sensitive spans from tool outputs under per-agent or workspace policies:
+
+```ts
+import { generateText, tool } from "ai";
+import { guardTools } from "@slashml/vercel-ai-provider";
+import { z } from "zod";
+
+const tools = guardTools(
+  {
+    queryBilling: tool({
+      description: "Query billing tables",
+      parameters: z.object({ sql: z.string() }),
+      execute: async ({ sql }) => runSql(sql),
+    }),
+  },
+  {
+    slashmlApiKey: process.env.SLASHML_API_KEY,
+    projectId: "proj_payments",
+    runId: "run_42",
+    redactPolicy: "soc2_coding",
+  },
+);
+
+const result = await generateText({ model, tools, prompt: "Summarize recent invoices" });
+```
 
 ## License
 

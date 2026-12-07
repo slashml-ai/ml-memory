@@ -10,8 +10,31 @@ const readline = require("readline");
 
 const DEFAULT_BASE_URL = "https://api.slashml.ai";
 const DEFAULT_CONSOLE_URL = "https://app.slashml.ai";
-const PACKAGE_VERSION = "1.0.16";
+const PACKAGE_VERSION = "1.2.0";
 const MAX_STOP_BLOCKS_PER_PROMPT = 3;
+const MAX_HOOK_DELTA_CHARS = Math.max(
+  1024,
+  Number(process.env.SLASHML_MAX_DELTA_CHARS || 16000) || 16000
+);
+function compactHookOpaqueBlobs(text) {
+  const s = String(text || "");
+  if (s.length <= 160) return s;
+  return s.replace(/\S{161,}/g, (tok) => {
+    const edge = Math.min(32, Math.max(8, Math.floor(tok.length / 6)));
+    return `${tok.slice(0, edge)}...[blob:${tok.length}c]...${tok.slice(-edge)}`;
+  });
+}
+let lastObservedVaultRevision = 0;
+
+function updateObservedVaultRevisionFromResponse(res) {
+  if (!res || !res.headers || typeof res.headers.get !== "function") return;
+  const raw = res.headers.get("x-slashml-vault-revision");
+  if (!raw) return;
+  const parsedRev = Number(raw);
+  if (Number.isFinite(parsedRev) && parsedRev > lastObservedVaultRevision) {
+    lastObservedVaultRevision = parsedRev;
+  }
+}
 
 function printHelp() {
   console.log(`@slashml/memory v${PACKAGE_VERSION} -- Official CLI & MCP Stdio Server for / ml (SlashML · https://slashml.ai)
@@ -37,6 +60,7 @@ Options:
   --code-only                    Expose only code & bug-localization MCP tools
   --code-mode                    Expose compact single meta-tool (execute_memory_code)
   --init                         Write ml-memory MCP entry to Cursor, Windsurf, or .mcp.json
+  --ellipsis                     With --init / init, scaffold .ellipsis/environments/slashml.yaml & PR review agent YAML
   --skill <name>                 Filter IDE config target during --init (default: ml-memory)
   --write-env                    Save SLASHML_API_KEY to .env in the current directory
   --hook                         Run as an ambient IDE/agent lifecycle hook (reads hook JSON from stdin)
@@ -54,7 +78,15 @@ Options:
   --file <path>                  Import memories from a local JSON, JSONL, CSV, or Markdown export file
   import-local, --import-local   Import local coding-agent memories (~/.claude/projects/*/memory/*.md, CLAUDE.md, .cursorrules, .windsurfrules, .cursor/rules)
   --dry-run                      Preview discovered memories during migrate or import-local without writing to / ml
-  --json                         Format status/sync/migrate output as JSON
+  mint-token, --mint-token       Mint a scoped delegated worker/coordinator token (sml_st_*)
+  revoke-token, --revoke-token   Instantly revoke delegated tokens for --agent <id> or --all
+  promote, --promote             Promote validated swarm run findings (--run <id>) to durable project memory
+  wrap-mcp, --wrap-mcp           Wrap any stdio or HTTP MCP server with synchronous / ml PreToolUse & redaction guardrails
+  install-shell-guards           Install POSIX PATH shims enforcing / ml PreToolUse guardrails on mutating shell CLIs
+  guard-exec                     Execute a shell command behind synchronous / ml PreToolUse policy evaluation
+  --run, --run-id <id>           Active swarm run identifier (or SLASHML_RUN_ID)
+  --project, --project-id <id>   Project scope identifier (or SLASHML_PROJECT_ID)
+  --json                         Format status/sync/migrate/token/promote output as JSON
   --signup <work-email>          Request a 6-digit OTP to provision a / ml free API key (requires work/custom domain @company.com; for @gmail.com / @hotmail.com sign in with Google/GitHub at https://app.slashml.ai)
   --verify <work-email> <code>   Verify 6-digit code and print the new SLASHML_API_KEY to stdout`);
 }
@@ -186,12 +218,22 @@ function parseCliArgs(argv) {
   let baseUrl = (process.env.SLASHML_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, "");
   let consoleUrl = (process.env.SLASHML_CONSOLE_URL || DEFAULT_CONSOLE_URL).replace(/\/+$/, "");
   let userId = process.env.SLASHML_USER_ID || "default";
+  let explicitUserId = (process.env.SLASHML_USER_ID || "").trim() || null;
+  let projectId = (process.env.SLASHML_PROJECT_ID || "").trim() || null;
+  let runId = (process.env.SLASHML_RUN_ID || "").trim() || null;
   let agentId = (process.env.SLASHML_AGENT_ID || "").trim() || null;
   let redactPolicy = (process.env.SLASHML_REDACT_POLICY || "").trim() || null;
   let redactScope = (process.env.SLASHML_REDACT_SCOPE || "").trim() || null;
   let codeOnly = false;
   let codeMode = false;
   let passiveWrites = process.env.SLASHML_PASSIVE_WRITES === "1";
+  let shadowMode =
+    process.env.SLASHML_SHADOW_MODE === "1" || process.env.SLASHML_PASSIVE_WRITES_ONLY === "1";
+  let bypassMode =
+    process.env.SLASHML_BYPASS === "1" ||
+    String(process.env.SLASHML_BYPASS || "").trim().toLowerCase() === "true";
+  let undoEventId = null;
+  let restoreEventId = null;
   let repo = null;
   let signupEmail = null;
   let verifyEmail = null;
@@ -204,6 +246,7 @@ function parseCliArgs(argv) {
   let isStatus = false;
   let jsonOutput = false;
   let isSyncRules = false;
+  let isEllipsis = false;
   let isWatchSandbox = false;
   let isDaemon = false;
   let isOnce = false;
@@ -217,15 +260,160 @@ function parseCliArgs(argv) {
   let importFile = null;
   let isImportLocal = false;
   let isDryRun = false;
+  let isMintToken = false;
+  let tokenTier = "worker";
+  let accessMode = null;
+  let ttlSeconds = 3600;
+  let canDelegate = false;
+  let printEnv = false;
+  let isRevokeToken = false;
+  let revokeAll = false;
+  let isPromote = false;
+  let promoteMemoryIds = [];
+  let discardUnpromoted = false;
+  let isWrapMcp = false;
+  let wrapServerName = null;
+  let upstreamUrl = null;
+  let upstreamCmd = null;
+  let wrapArgv = [];
+  let isGuardExec = false;
+  let guardExecArgv = [];
+  let isInstallShellGuards = false;
+  let guardBinDir = process.env.SLASHML_GUARD_BIN_DIR || "/tmp/.slashml-guards/bin";
+  let guardCommands = null;
+  let profilePath = null;
+  let guardTimeoutMs = null;
+  let failMode = (process.env.SLASHML_GUARD_FAIL_MODE || "open").trim().toLowerCase();
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "-h" || arg === "--help" || arg === "help") {
+    if (arg === "wrap-mcp" || arg === "--wrap-mcp") {
+      isWrapMcp = true;
+      for (let j = i + 1; j < argv.length; j++) {
+        const w = argv[j];
+        if (w === "--") {
+          wrapArgv = argv.slice(j + 1);
+          break;
+        } else if ((w === "--name" || w === "--server-name") && j + 1 < argv.length) {
+          wrapServerName = argv[++j].trim() || null;
+        } else if ((w === "--upstream-url" || w === "--url") && j + 1 < argv.length) {
+          upstreamUrl = argv[++j].trim().replace(/\/+$/, "");
+        } else if (w === "--upstream-cmd" && j + 1 < argv.length) {
+          upstreamCmd = argv[++j];
+        } else if (w === "--api-key" && j + 1 < argv.length) {
+          apiKey = argv[++j];
+        } else if (w === "--base-url" && j + 1 < argv.length) {
+          baseUrl = argv[++j].replace(/\/+$/, "");
+        } else if ((w === "--run" || w === "--run-id") && j + 1 < argv.length) {
+          runId = argv[++j].trim() || null;
+        } else if ((w === "--project" || w === "--project-id") && j + 1 < argv.length) {
+          projectId = argv[++j].trim() || null;
+        } else if ((w === "--user" || w === "--user-id") && j + 1 < argv.length) {
+          userId = argv[++j];
+          explicitUserId = userId;
+        } else if ((w === "--agent" || w === "--agent-id") && j + 1 < argv.length) {
+          agentId = argv[++j].trim() || null;
+        } else if (w === "--redact-policy" && j + 1 < argv.length) {
+          redactPolicy = argv[++j].trim() || null;
+        } else if (w === "--redact-scope" && j + 1 < argv.length) {
+          redactScope = argv[++j].trim() || null;
+        } else if (w === "--timeout-ms" && j + 1 < argv.length) {
+          guardTimeoutMs = Math.max(100, Number(argv[++j]) || 5000);
+        } else if (w === "--fail-mode" && j + 1 < argv.length) {
+          failMode = argv[++j].trim().toLowerCase();
+        } else if (!w.startsWith("-")) {
+          wrapArgv = argv.slice(j);
+          break;
+        }
+      }
+      break;
+    } else if (arg === "guard-exec" || arg === "--guard-exec") {
+      isGuardExec = true;
+      for (let j = i + 1; j < argv.length; j++) {
+        const g = argv[j];
+        if (g === "--") {
+          guardExecArgv = argv.slice(j + 1);
+          break;
+        } else if (g === "--api-key" && j + 1 < argv.length) {
+          apiKey = argv[++j];
+        } else if (g === "--base-url" && j + 1 < argv.length) {
+          baseUrl = argv[++j].replace(/\/+$/, "");
+        } else if ((g === "--run" || g === "--run-id") && j + 1 < argv.length) {
+          runId = argv[++j].trim() || null;
+        } else if ((g === "--project" || g === "--project-id") && j + 1 < argv.length) {
+          projectId = argv[++j].trim() || null;
+        } else if ((g === "--user" || g === "--user-id") && j + 1 < argv.length) {
+          userId = argv[++j];
+          explicitUserId = userId;
+        } else if ((g === "--agent" || g === "--agent-id") && j + 1 < argv.length) {
+          agentId = argv[++j].trim() || null;
+        } else if (g === "--redact-policy" && j + 1 < argv.length) {
+          redactPolicy = argv[++j].trim() || null;
+        } else if (g === "--timeout-ms" && j + 1 < argv.length) {
+          guardTimeoutMs = Math.max(100, Number(argv[++j]) || 1500);
+        } else if (g === "--fail-mode" && j + 1 < argv.length) {
+          failMode = argv[++j].trim().toLowerCase();
+        } else if (g === "--bin-dir" && j + 1 < argv.length) {
+          guardBinDir = argv[++j];
+        } else {
+          guardExecArgv = argv.slice(j);
+          break;
+        }
+      }
+      break;
+    } else if (arg === "-h" || arg === "--help" || arg === "help") {
       isHelp = true;
     } else if (arg === "-v" || arg === "--version" || arg === "version") {
       isVersion = true;
     } else if (arg === "init" || arg === "--init") {
       isInit = true;
+    } else if (arg === "--ellipsis") {
+      isEllipsis = true;
+    } else if (arg === "mint-token" || arg === "--mint-token") {
+      isMintToken = true;
+    } else if (arg === "revoke-token" || arg === "--revoke-token") {
+      isRevokeToken = true;
+    } else if (arg === "promote" || arg === "--promote") {
+      isPromote = true;
+    } else if (arg === "install-shell-guards" || arg === "--install-shell-guards") {
+      isInstallShellGuards = true;
+    } else if (arg === "--tier" && i + 1 < argv.length) {
+      tokenTier = argv[++i].trim().toLowerCase();
+    } else if (arg === "--access-mode" && i + 1 < argv.length) {
+      accessMode = argv[++i].trim().toLowerCase();
+    } else if ((arg === "--ttl" || arg === "--ttl-seconds") && i + 1 < argv.length) {
+      ttlSeconds = Math.max(1, Number(argv[++i]) || 3600);
+    } else if (arg === "--can-delegate") {
+      canDelegate = true;
+    } else if (arg === "--env" || arg === "--print-env") {
+      printEnv = true;
+    } else if (arg === "--all") {
+      revokeAll = true;
+    } else if (arg === "--memory-ids" && i + 1 < argv.length) {
+      const ids = argv[++i]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      promoteMemoryIds.push(...ids);
+    } else if (arg === "--discard-unpromoted") {
+      discardUnpromoted = true;
+    } else if ((arg === "--run" || arg === "--run-id") && i + 1 < argv.length) {
+      runId = argv[++i].trim() || null;
+    } else if ((arg === "--project" || arg === "--project-id") && i + 1 < argv.length) {
+      projectId = argv[++i].trim() || null;
+    } else if (arg === "--bin-dir" && i + 1 < argv.length) {
+      guardBinDir = argv[++i];
+    } else if (arg === "--commands" && i + 1 < argv.length) {
+      guardCommands = argv[++i]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (arg === "--profile" && i + 1 < argv.length) {
+      profilePath = argv[++i];
+    } else if (arg === "--timeout-ms" && i + 1 < argv.length) {
+      guardTimeoutMs = Math.max(100, Number(argv[++i]) || 1500);
+    } else if (arg === "--fail-mode" && i + 1 < argv.length) {
+      failMode = argv[++i].trim().toLowerCase();
     } else if (arg === "--hook" || arg === "hook") {
       isHook = true;
     } else if (arg === "--hook-daemon") {
@@ -266,6 +454,14 @@ function parseCliArgs(argv) {
       transcriptDir = argv[++i];
     } else if (arg === "--status" || arg === "status") {
       isStatus = true;
+    } else if (arg === "--shadow" || arg === "--passive-writes-only") {
+      shadowMode = true;
+    } else if (arg === "--bypass") {
+      bypassMode = true;
+    } else if ((arg === "undo" || arg === "--undo") && i + 1 < argv.length) {
+      undoEventId = argv[++i].trim();
+    } else if ((arg === "restore" || arg === "--restore") && i + 1 < argv.length) {
+      restoreEventId = argv[++i].trim();
     } else if (arg === "--json") {
       jsonOutput = true;
     } else if (arg === "--skill" && i + 1 < argv.length) {
@@ -276,9 +472,10 @@ function parseCliArgs(argv) {
       baseUrl = argv[++i].replace(/\/+$/, "");
     } else if (arg === "--console-url" && i + 1 < argv.length) {
       consoleUrl = argv[++i].replace(/\/+$/, "");
-    } else if (arg === "--user-id" && i + 1 < argv.length) {
+    } else if ((arg === "--user" || arg === "--user-id") && i + 1 < argv.length) {
       userId = argv[++i];
-    } else if (arg === "--agent-id" && i + 1 < argv.length) {
+      explicitUserId = userId;
+    } else if ((arg === "--agent" || arg === "--agent-id") && i + 1 < argv.length) {
       agentId = argv[++i].trim() || null;
     } else if (arg === "--redact-policy" && i + 1 < argv.length) {
       redactPolicy = argv[++i].trim() || null;
@@ -317,6 +514,9 @@ function parseCliArgs(argv) {
     baseUrl,
     consoleUrl,
     userId,
+    explicitUserId,
+    projectId,
+    runId,
     agentId,
     redactPolicy,
     redactScope,
@@ -333,8 +533,13 @@ function parseCliArgs(argv) {
     hookEvent,
     isInstallHooks,
     isStatus,
+    shadowMode,
+    bypassMode,
+    undoEventId,
+    restoreEventId,
     jsonOutput,
     isSyncRules,
+    isEllipsis,
     isWatchSandbox,
     isDaemon,
     isOnce,
@@ -348,6 +553,30 @@ function parseCliArgs(argv) {
     importFile,
     isImportLocal,
     isDryRun,
+    isMintToken,
+    tokenTier,
+    accessMode,
+    ttlSeconds,
+    canDelegate,
+    printEnv,
+    isRevokeToken,
+    revokeAll,
+    isPromote,
+    promoteMemoryIds,
+    discardUnpromoted,
+    isWrapMcp,
+    wrapServerName,
+    upstreamUrl,
+    upstreamCmd,
+    wrapArgv,
+    isGuardExec,
+    guardExecArgv,
+    isInstallShellGuards,
+    guardBinDir,
+    guardCommands,
+    profilePath,
+    guardTimeoutMs,
+    failMode,
   };
 }
 
@@ -368,7 +597,12 @@ function saveApiKeyToEnvFile(apiKey, cwd = process.cwd()) {
   } else {
     content = content ? `${content.replace(/\n*$/, "")}\n${line}\n` : `${line}\n`;
   }
-  fs.writeFileSync(envPath, content, "utf8");
+  fs.writeFileSync(envPath, content, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(envPath, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
 
   const gitignorePath = path.join(cwd, ".gitignore");
   if (fs.existsSync(gitignorePath)) {
@@ -452,7 +686,12 @@ function nativeNodeInit(skill, apiKey, repo = null, writeEnv = false, extraEnv =
     }
     delete data.mcpServers["/ml-memory"];
     data.mcpServers["ml-memory"] = serverEntry;
-    fs.writeFileSync(target, JSON.stringify(data, null, 2) + "\n", "utf8");
+    fs.writeFileSync(target, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
     console.log(`Configured ml-memory MCP in ${target}`);
   }
 }
@@ -577,7 +816,117 @@ if (parsed.verifyEmail) {
   return;
 }
 
+function initEllipsisWorkspace(opts) {
+  const workspaceDir = path.resolve(opts.repo || process.cwd());
+  const repoName = path.basename(workspaceDir.replace(/[\\/]+$/, "")) || "repo";
+  const userId = opts.userId || process.env.SLASHML_USER_ID || `${repoName}-org`;
+  const projectId = opts.projectId || process.env.SLASHML_PROJECT_ID || repoName;
+  const hasPkgJson = fs.existsSync(path.join(workspaceDir, "package.json"));
+
+  const envDir = path.join(workspaceDir, ".ellipsis", "environments");
+  const agentsDir = path.join(workspaceDir, ".ellipsis", "agents");
+  fs.mkdirSync(envDir, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
+
+  const envYamlPath = path.join(envDir, "slashml.yaml");
+  const agentYamlPath = path.join(agentsDir, "slashml-pr-review.yaml");
+
+  const buildBaseInputs = hasPkgJson ? `    inputs:\n      - ${repoName}/package.json\n` : `    inputs: []\n`;
+  const npmInstallLine = hasPkgJson ? `\n      cd /sandbox/${repoName}\n      npm install` : "";
+  const envYaml = `ellipsis:
+  kind: environment
+  name: slashml
+
+repositories:
+  - name: ${repoName}
+
+variables:
+  - name: SLASHML_API_KEY
+  - name: SLASHML_USER_ID
+    value: ${userId}
+  - name: SLASHML_PROJECT_ID
+    value: ${projectId}
+
+hooks:
+  build_base:
+${buildBaseInputs}    run: |
+      npm install -g @slashml/mcp || sudo npm install -g @slashml/mcp${npmInstallLine}
+  before_start: |
+    cd /sandbox/${repoName}
+    slashml-mcp sync-rules
+    slashml-mcp watch-sandbox --daemon
+  validate: |
+    command -v slashml-mcp
+
+compute:
+  cpu: 2
+  memory: 8GB
+  timeout: 30m
+
+mcp_servers:
+  - name: ml-memory
+    command: slashml-mcp
+    env:
+      SLASHML_API_KEY: \${SLASHML_API_KEY}
+      SLASHML_USER_ID: ${userId}
+      SLASHML_PROJECT_ID: ${projectId}
+`;
+
+  const agentYaml = `ellipsis:
+  kind: agent
+  name: slashml-pr-review
+  description: Stateful PR review agent powered by / ml persistent memory
+
+trigger:
+  type: react
+  pull_request:
+    on: [pushed]
+    repositories: [${repoName}]
+    draft: false
+
+session:
+  claude_code:
+    model: claude-opus-5-5
+    effort: high
+    prompt: |
+      Review the pull request diff against the architectural rules synced in CLAUDE.md
+      and query \`ml-memory\` (\`search_memories\` and \`find_bug_candidates\`) for any domain
+      invariants touching the modified files. If a rule is violated, explain the violation
+      citing the \`/ ml\` memory ID and push a fix or comment on the PR.
+  environment: slashml
+  budget:
+    session: 5
+    day: 25
+`;
+
+  fs.writeFileSync(envYamlPath, envYaml, "utf8");
+  fs.writeFileSync(agentYamlPath, agentYaml, "utf8");
+  if (opts.jsonOutput) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          status: "initialized",
+          target: "ellipsis",
+          repo: repoName,
+          files: [envYamlPath, agentYamlPath],
+        },
+        null,
+        2
+      ) + "\n"
+    );
+  } else {
+    console.log(`[/ ml] Scaffolded Ellipsis configs for "${repoName}":`);
+    console.log(`  - ${envYamlPath}`);
+    console.log(`  - ${agentYamlPath}`);
+    console.log("Next: add SLASHML_API_KEY in Ellipsis -> Secrets, then commit & push .ellipsis/.");
+  }
+}
+
 if (parsed.isInit) {
+  if (parsed.isEllipsis) {
+    initEllipsisWorkspace(parsed);
+    process.exit(0);
+  }
   nativeNodeInit(parsed.skill, parsed.apiKey, parsed.repo, parsed.writeEnv, {
     agentId: parsed.agentId,
     redactPolicy: parsed.redactPolicy,
@@ -1398,10 +1747,25 @@ async function runStatusCommand(opts) {
     ? serverStatus.flagged_noisy_memories
     : [];
 
+  const loopMode = String((serverStatus && serverStatus.context_loop_mode) || "active").toUpperCase();
+  const silentRatePct =
+    serverStatus && typeof serverStatus.silent_rate_pct === "number"
+      ? Number(serverStatus.silent_rate_pct)
+      : eventsProcessed > 0
+        ? Number((100.0 * Math.max(0, eventsProcessed - amnesiaIntercepted) / eventsProcessed).toFixed(1))
+        : 100.0;
+  const shadowWouldBlocks = Number((serverStatus && serverStatus.shadow_would_blocks) || 0);
+  const recentContextEvents = Array.isArray(serverStatus && serverStatus.recent_context_events)
+    ? serverStatus.recent_context_events
+    : [];
+
   const summaryLine =
     (serverStatus && serverStatus.summary_line) ||
     `${memoriesAssimilated} rules learned passively • ${amnesiaIntercepted} amnesia episodes intercepted • ${Math.round(noiseFilteredPct)}% stream noise filtered`;
   const result = {
+    context_loop_mode: loopMode.toLowerCase(),
+    silent_rate_pct: silentRatePct,
+    shadow_would_blocks: shadowWouldBlocks,
     conversation_tokens_processed: tokensProcessed,
     stream_noise_filtered_pct: noiseFilteredPct,
     memories_assimilated: memoriesAssimilated,
@@ -1412,6 +1776,7 @@ async function runStatusCommand(opts) {
     objections_resolved_on_retry: objectionsResolvedOnRetry,
     memories_auto_downgraded: memoriesAutoDowngraded,
     flagged_noisy_memories: flaggedNoisyMemories,
+    recent_context_events: recentContextEvents,
     events_processed: eventsProcessed,
     events_filtered_noise: eventsFiltered,
     summary_line: summaryLine,
@@ -1426,12 +1791,15 @@ async function runStatusCommand(opts) {
   console.log("──────────────────────────────────────────────────────────────────────");
   console.log(summaryLine);
   console.log("");
+  console.log(`  Runtime Mode                    : ${loopMode} (fail-open · ${silentRatePct.toFixed(1)}% silent)`);
   console.log(`  # Conversation Tokens Processed : ${tokensProcessed.toLocaleString("en-US")}`);
   console.log(`  % Stream Noise Filtered         : ${noiseFilteredPct.toFixed(1)}%`);
   console.log(
     `  # New Memories Assimilated      : ${memoriesAssimilated}${memoriesSuperseded > 0 ? ` (${memoriesSuperseded} superseded)` : ""}`
   );
-  console.log(`  # Amnesia Episodes Intercepted  : ${amnesiaIntercepted}`);
+  console.log(
+    `  # Amnesia Episodes Intercepted  : ${amnesiaIntercepted}${shadowWouldBlocks > 0 ? ` (${shadowWouldBlocks} shadow would-blocks)` : ""}`
+  );
   if (
     objectionsRepeatSuppressed > 0 ||
     objectionsResolvedOnRetry > 0 ||
@@ -1443,6 +1811,15 @@ async function runStatusCommand(opts) {
     console.log(
       `  # Repeat Objections Suppressed  : ${objectionsRepeatSuppressed}${memoriesAutoDowngraded > 0 ? ` (${memoriesAutoDowngraded} noisy memories auto-downgraded)` : ""}`
     );
+  }
+  if (recentContextEvents.length > 0) {
+    console.log("");
+    console.log("  Recent Reversible Events (1-click undo via `npx @slashml/memory undo <event_id>`):");
+    for (const ev of recentContextEvents.slice(0, 5)) {
+      const tag = String(ev.event_type || "EVENT").padEnd(15);
+      const st = ev.status === "reverted" ? " [reverted]" : "";
+      console.log(`    ${ev.event_id}  ${tag}  ${String(ev.summary || "").slice(0, 72)}${st}`);
+    }
   }
 }
 
@@ -1591,17 +1968,155 @@ function writeDefaultHookOutput(isGeminiHook, rawEventName, isCursorHook = false
   }
 }
 
-function resolveHookProjectId(opts, payload) {
-  const explicit = [
-    payload && payload.project_id,
-    payload && payload.projectId,
-    process.env.SLASHML_PROJECT_ID,
-  ];
-  for (const val of explicit) {
-    if (typeof val === "string" && val.trim()) {
-      return val.trim();
+const _GIT_WORKSPACE_CACHE = new Map();
+const GENERIC_CONTAINER_DIR_NAMES = new Set([
+  "workspace",
+  "work",
+  "app",
+  "repo",
+  "src",
+  "code",
+  "root",
+  "home",
+  "tmp",
+  "project",
+  "projects",
+]);
+
+function normalizeGitRemoteUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+
+  // SCP-style git remote: git@github.com:org/repo.git (exclude Windows drive paths and URL schemes)
+  if (!/^[a-zA-Z]+:\/\//.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    const scpMatch = trimmed.match(/^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/);
+    if (scpMatch) {
+      const host = scpMatch[1].toLowerCase();
+      const repoPath = scpMatch[2].replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+      if (host && repoPath && !repoPath.startsWith(".")) {
+        return `${host}/${repoPath}`;
+      }
+    }
+    return "";
+  }
+
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === "file:") return "";
+    const host = (u.hostname || "").toLowerCase();
+    const repoPath = decodeURIComponent(u.pathname || "")
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/\.git$/i, "")
+      .toLowerCase();
+    if (host && repoPath) {
+      return `${host}/${repoPath}`;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function inspectGitWorkspace(startDir) {
+  if (typeof startDir !== "string" || !startDir.trim()) {
+    return { gitRoot: "", remoteId: "", rootSha: "" };
+  }
+  const resolved = path.resolve(startDir.trim());
+  if (_GIT_WORKSPACE_CACHE.has(resolved)) {
+    return _GIT_WORKSPACE_CACHE.get(resolved);
+  }
+  const empty = { gitRoot: "", remoteId: "", rootSha: "" };
+  try {
+    if (!fs.existsSync(resolved)) {
+      _GIT_WORKSPACE_CACHE.set(resolved, empty);
+      return empty;
+    }
+  } catch {
+    return empty;
+  }
+  const { execFileSync } = require("child_process");
+  const gitOpts = {
+    cwd: resolved,
+    timeout: 300,
+    stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8",
+  };
+  let gitRoot = "";
+  try {
+    gitRoot = String(execFileSync("git", ["rev-parse", "--show-toplevel"], gitOpts) || "").trim();
+  } catch {
+    _GIT_WORKSPACE_CACHE.set(resolved, empty);
+    return empty;
+  }
+  if (!gitRoot) {
+    _GIT_WORKSPACE_CACHE.set(resolved, empty);
+    return empty;
+  }
+  const normRoot = path.resolve(gitRoot);
+  if (_GIT_WORKSPACE_CACHE.has(normRoot)) {
+    const cached = _GIT_WORKSPACE_CACHE.get(normRoot);
+    _GIT_WORKSPACE_CACHE.set(resolved, cached);
+    return cached;
+  }
+  let remoteId = "";
+  try {
+    const rawRemote = String(execFileSync("git", ["remote", "get-url", "origin"], { ...gitOpts, cwd: normRoot }) || "").trim();
+    remoteId = normalizeGitRemoteUrl(rawRemote);
+  } catch {
+    remoteId = "";
+  }
+  let rootSha = "";
+  if (!remoteId) {
+    try {
+      const rawRoots = String(
+        execFileSync("git", ["rev-list", "--max-parents=0", "HEAD"], { ...gitOpts, cwd: normRoot }) || ""
+      ).trim();
+      const firstLine = rawRoots.split(/\r?\n/)[0] || "";
+      if (/^[0-9a-f]{12,64}$/i.test(firstLine.trim())) {
+        rootSha = firstLine.trim().slice(0, 12).toLowerCase();
+      }
+    } catch {
+      rootSha = "";
     }
   }
+  const info = { gitRoot: normRoot, remoteId, rootSha };
+  _GIT_WORKSPACE_CACHE.set(normRoot, info);
+  _GIT_WORKSPACE_CACHE.set(resolved, info);
+  return info;
+}
+
+function normalizeRepoRelativePath(rawPath, gitRoot, workspaceDir) {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const baseRoot = gitRoot || workspaceDir || "";
+  if (baseRoot && path.isAbsolute(trimmed)) {
+    const rel = path.relative(baseRoot, trimmed);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    }
+  }
+  return trimmed.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+}
+
+function normalizeToolInputPaths(toolIn, gitRoot, workspaceDir) {
+  if (!toolIn || typeof toolIn !== "object" || Array.isArray(toolIn)) return toolIn;
+  let mutated = false;
+  const out = { ...toolIn };
+  for (const k of ["file_path", "path", "Path", "target_file"]) {
+    if (typeof out[k] === "string" && out[k].trim()) {
+      const norm = normalizeRepoRelativePath(out[k], gitRoot, workspaceDir);
+      if (norm && norm !== out[k]) {
+        out[k] = norm;
+        mutated = true;
+      }
+    }
+  }
+  return mutated ? out : toolIn;
+}
+
+function resolveHookProjectContext(opts, payload) {
   const dirCandidates = [
     opts && opts.repo,
     payload && Array.isArray(payload.workspacePaths) && payload.workspacePaths[0],
@@ -1610,16 +2125,83 @@ function resolveHookProjectId(opts, payload) {
     payload && payload.cwd,
     process.cwd(),
   ];
+  let workspaceDir = "";
+  for (const dir of dirCandidates) {
+    if (typeof dir === "string" && dir.trim()) {
+      workspaceDir = path.resolve(dir.trim().replace(/[\\/]+$/, "") || dir.trim());
+      break;
+    }
+  }
+  const gitInfo = workspaceDir ? inspectGitWorkspace(workspaceDir) : { gitRoot: "", remoteId: "", rootSha: "" };
+  const gitRoot = gitInfo.gitRoot || "";
+
+  const explicit = [
+    payload && payload.project_id,
+    payload && payload.projectId,
+    opts && opts.projectId,
+    process.env.SLASHML_PROJECT_ID,
+  ];
+  for (const val of explicit) {
+    if (typeof val === "string" && val.trim()) {
+      const explicitAliases = Array.isArray(payload && payload.project_aliases)
+        ? payload.project_aliases.map(String).map((s) => s.trim()).filter(Boolean)
+        : [];
+      return {
+        projectId: val.trim(),
+        projectAliases: explicitAliases,
+        gitRoot,
+        workspaceDir,
+      };
+    }
+  }
+
+  let canonicalId = "";
+  if (gitInfo.remoteId) {
+    canonicalId = gitInfo.remoteId;
+  } else if (gitInfo.rootSha) {
+    canonicalId = `git:${gitInfo.rootSha}`;
+  }
+
+  const aliases = [];
+  const addAlias = (cand) => {
+    const s = typeof cand === "string" ? cand.trim() : "";
+    if (!s || s === "." || s === "/") return;
+    const low = s.toLowerCase();
+    if (canonicalId && low === canonicalId.toLowerCase()) return;
+    if (canonicalId && GENERIC_CONTAINER_DIR_NAMES.has(low)) return;
+    if (!aliases.some((a) => a.toLowerCase() === low)) {
+      aliases.push(s);
+    }
+  };
+
+  if (gitInfo.remoteId && gitInfo.remoteId.includes("/")) {
+    addAlias(gitInfo.remoteId.split("/").pop());
+  }
+  if (gitRoot) {
+    addAlias(path.basename(gitRoot));
+  }
+  if (workspaceDir) {
+    addAlias(path.basename(workspaceDir));
+  }
+
+  if (canonicalId) {
+    return { projectId: canonicalId, projectAliases: aliases, gitRoot, workspaceDir };
+  }
+
   for (const dir of dirCandidates) {
     if (typeof dir === "string" && dir.trim()) {
       const cleaned = dir.trim().replace(/[\\/]+$/, "");
       const base = path.basename(cleaned);
       if (base && base !== "." && base !== "/") {
-        return base;
+        return { projectId: base, projectAliases: [], gitRoot, workspaceDir };
       }
     }
   }
-  return "";
+  return { projectId: "", projectAliases: [], gitRoot, workspaceDir };
+}
+
+function resolveHookProjectId(opts, payload) {
+  return resolveHookProjectContext(opts, payload).projectId;
 }
 
 async function runAmbientHookMode(opts) {
@@ -1700,6 +2282,16 @@ async function runAmbientHookMode(opts) {
     WINDSURF_HOOK_EVENT_MAP[rawEventName] ||
     HERMES_HOOK_EVENT_MAP[rawEventName] ||
     (rawEventName === "PreInvocation" ? "UserPromptSubmit" : rawEventName);
+
+  // Instant local emergency bypass (<1 ms, zero network calls)
+  if (
+    process.env.SLASHML_BYPASS === "1" ||
+    String(process.env.SLASHML_BYPASS || "").trim().toLowerCase() === "true" ||
+    opts.bypassMode
+  ) {
+    writeDefaultHookOutput(isGeminiHook, rawEventName, isCursorHook);
+    return;
+  }
 
   // On Gemini CLI Stop, only evaluate normal completion turns (NO_TOOL_CALL)
   if (isGeminiHook && rawEventName === "Stop") {
@@ -1788,16 +2380,19 @@ async function runAmbientHookMode(opts) {
       process.env.SLASHML_SESSION_ID ||
       ""
   ).trim();
-  const projectId = resolveHookProjectId(opts, payload);
+  const projectCtx = resolveHookProjectContext(opts, payload);
+  const projectId = projectCtx.projectId;
+  const projectAliases = projectCtx.projectAliases;
   const scopeStateKey = `${projectId || "_default"}:${sessionKey || "_default"}`;
 
   // / ml (SlashML · https://slashml.ai · github.com/slashml-ai/ml-memory · support@slashml.ai)
   function persistPendingToolContext() {
     if (!toolIn || typeof toolIn !== "object") return;
+    const normToolIn = normalizeToolInputPaths(toolIn, projectCtx.gitRoot, projectCtx.workspaceDir);
     const refObj = {};
-    for (const k of ["file_path", "path", "Path", "command", "CommandLine"]) {
-      if (typeof toolIn[k] === "string" && toolIn[k].trim()) {
-        refObj[k] = toolIn[k].trim().slice(0, 400);
+    for (const k of ["file_path", "path", "Path", "target_file", "command", "CommandLine"]) {
+      if (typeof normToolIn[k] === "string" && normToolIn[k].trim()) {
+        refObj[k] = normToolIn[k].trim().slice(0, 400);
       }
     }
     if (Object.keys(refObj).length === 0) return;
@@ -1900,12 +2495,13 @@ async function runAmbientHookMode(opts) {
     );
   }
 
-  const deltaText = rawCandidateText
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, " ")
-    .replace(/[\u2500-\u257f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 1024);
+  const deltaText = compactHookOpaqueBlobs(
+    rawCandidateText
+      .replace(/<thinking>[\s\S]*?<\/thinking>/gi, " ")
+      .replace(/[\u2500-\u257f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+  ).slice(0, MAX_HOOK_DELTA_CHARS);
 
   const whisperKey = sessionKey || scopeStateKey;
   if (!dedupState.stop_turn_by_session || typeof dedupState.stop_turn_by_session !== "object") {
@@ -2104,6 +2700,8 @@ async function runAmbientHookMode(opts) {
     delete dedupState.pending_tool_input_by_session[scopeStateKey];
   }
 
+  effectiveToolIn = normalizeToolInputPaths(effectiveToolIn, projectCtx.gitRoot, projectCtx.workspaceDir);
+
   const interveneReqBody = {
     hook_event_name: hookEvent,
     prompt: payload.prompt || payload.lastUserInput || deltaText,
@@ -2123,9 +2721,16 @@ async function runAmbientHookMode(opts) {
     whispered_memory_ids: whisperedMemoryIds,
     ...(overriddenMemoryIds.length > 0 ? { overridden_memory_ids: overriddenMemoryIds } : {}),
     commit_writes: isMidTurnContinuation ? false : true,
+    ...(opts.shadowMode ||
+    process.env.SLASHML_SHADOW_MODE === "1" ||
+    process.env.SLASHML_PASSIVE_WRITES_ONLY === "1"
+      ? { passive_writes_only: true }
+      : {}),
     model: process.env.SLASHML_MODEL || undefined,
     user_id: opts.userId,
     ...(projectId ? { project_id: projectId } : {}),
+    ...(projectAliases.length > 0 ? { project_aliases: projectAliases } : {}),
+    ...(opts.runId ? { run_id: opts.runId } : {}),
     session_id: whisperKey,
     ...(opts.redactPolicy ? { redact_policy: opts.redactPolicy } : {}),
     ...(opts.redactScope ? { redact_scope: opts.redactScope } : {}),
@@ -2390,12 +2995,28 @@ async function runAmbientHookMode(opts) {
   }
 }
 
+const DEFAULT_SANDBOX_RUN_DIR = path.join(os.homedir(), ".slashml", "run");
 const SANDBOX_INTERVENTION_PATH =
-  process.env.SLASHML_SANDBOX_INTERVENTION_PATH || "/tmp/slashml-sandbox-intervention.json";
+  process.env.SLASHML_SANDBOX_INTERVENTION_PATH ||
+  path.join(DEFAULT_SANDBOX_RUN_DIR, "slashml-sandbox-intervention.json");
 const SANDBOX_OFFSETS_PATH =
-  process.env.SLASHML_SANDBOX_OFFSETS_PATH || "/tmp/slashml-sandbox-offsets.json";
+  process.env.SLASHML_SANDBOX_OFFSETS_PATH ||
+  path.join(DEFAULT_SANDBOX_RUN_DIR, "slashml-sandbox-offsets.json");
 const SANDBOX_PID_PATH =
-  process.env.SLASHML_SANDBOX_PID_PATH || "/tmp/slashml-watch-sandbox.pid";
+  process.env.SLASHML_SANDBOX_PID_PATH ||
+  path.join(DEFAULT_SANDBOX_RUN_DIR, "slashml-watch-sandbox.pid");
+
+function writePrivateRunFile(targetPath, bodyStr) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {}
+  fs.writeFileSync(targetPath, bodyStr, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(targetPath, 0o600);
+  } catch {}
+}
 
 function resolveSandboxTargets(explicitRepo) {
   if (explicitRepo && String(explicitRepo).trim()) {
@@ -2460,8 +3081,9 @@ function upsertAmbientMarkdownSection(filePath, sectionBody) {
 async function runSyncRulesCommand(opts) {
   const targets = resolveSandboxTargets(opts.repo);
   const primaryDir = targets[0] || process.cwd();
-  const projectId =
-    process.env.SLASHML_PROJECT_ID || path.basename(primaryDir.replace(/[\\/]+$/, "")) || "default";
+  const projectCtx = resolveHookProjectContext({ ...opts, repo: primaryDir }, {});
+  const projectId = projectCtx.projectId || "default";
+  const projectAliases = projectCtx.projectAliases;
 
   if (!opts.apiKey) {
     if (!opts.silent) {
@@ -2488,7 +3110,11 @@ async function runSyncRulesCommand(opts) {
       user_id: targetUserId,
       limit: "200",
       include_code: "false",
+      inherit_scopes: "true",
     });
+    if (projectId) q.set("project_id", projectId);
+    if (projectAliases.length > 0) q.set("project_aliases", projectAliases.join(","));
+    if (opts.runId) q.set("run_id", opts.runId);
     const listResp = await apiRequest(opts, "GET", `/v1/memories?${q.toString()}`);
     const rawItems = Array.isArray(listResp)
       ? listResp
@@ -2502,21 +3128,33 @@ async function runSyncRulesCommand(opts) {
       ...reversedItems.filter((item) => item && item.user_id === targetUserId),
       ...reversedItems.filter((item) => item && item.user_id !== targetUserId),
     ];
+    let backgroundFactCount = 0;
     for (const item of orderedItems) {
       if (!item || typeof item !== "object") continue;
       const meta = item.metadata && typeof item.metadata === "object" ? item.metadata : {};
       if (meta.kind === "code_symbol" || meta.modality === "code") continue;
+      const cat = String(item.category || meta.category || "").trim().toUpperCase();
+      // Keep recall-only background facts in the vault (searchable via ml-memory search_memories)
+      // so CLAUDE.md / AGENTS.md stays concise and focused on enforceable rules and CI/tool fixes.
+      if (cat === "FACT" || cat.endsWith("_FACT")) {
+        backgroundFactCount += 1;
+        continue;
+      }
       const text = String(item.memory || item.text || item.content || "").trim();
       if (!text || text.startsWith("[FILE] ")) continue;
       const norm = text.toLowerCase();
       if (seenText.has(norm)) continue;
       seenText.add(norm);
+      const id = String(item.id || item.memory_id || `mem_${memories.length + 1}`);
+      const isResolution = cat.endsWith("RESOLUTION") || id.startsWith("case_");
       memories.push({
-        id: String(item.id || item.memory_id || `mem_${memories.length + 1}`),
+        id,
         user_id: item.user_id || null,
+        category: isResolution ? "resolution" : "rule",
         text,
       });
     }
+    opts._backgroundFactCount = backgroundFactCount;
   } catch {
     // Fail-open if listing memories fails
   }
@@ -2536,7 +3174,7 @@ async function runSyncRulesCommand(opts) {
   const lines = [
     "## / ml Ambient Project Memory (Auto-Synced)",
     "",
-    "The following architectural rules, project invariants, and PR review corrections are persisted across ephemeral sandbox sessions by `/ ml` (`https://slashml.ai`). Follow them strictly:",
+    "The following architectural rules, project invariants, and verified CI/tool fixes are persisted across ephemeral sandbox sessions by `/ ml` (`https://slashml.ai`). Follow them strictly:",
     "",
   ];
   if (activeIntervention) {
@@ -2547,12 +3185,36 @@ async function runSyncRulesCommand(opts) {
     }
     lines.push("");
   }
+  const proceduralFixes = memories.filter(
+    (m) => m.category === "resolution" || m.id.startsWith("case_")
+  );
+  const standingRules = memories.filter(
+    (m) => m.category !== "resolution" && !m.id.startsWith("case_")
+  );
   if (memories.length === 0) {
-    lines.push("- *(No project rules recorded yet for this workspace namespace. New rules and PR review corrections will be assimilated automatically during this session.)*");
+    lines.push("- *(No active rules recorded yet for this workspace namespace. New rules and PR review corrections will be assimilated automatically during this session.)*");
   } else {
-    for (const m of memories.slice(0, 20)) {
-      lines.push(`- **[${m.id}]** ${m.text}`);
+    if (standingRules.length > 0) {
+      lines.push("### Standing Rules & Architecture Decisions");
+      lines.push("");
+      for (const m of standingRules.slice(0, 25)) {
+        lines.push(`- **[${m.id}]** ${m.text}`);
+      }
+      lines.push("");
     }
+    if (proceduralFixes.length > 0) {
+      lines.push("### Known CI & Tool Fixes");
+      lines.push("");
+      for (const m of proceduralFixes.slice(0, 10)) {
+        lines.push(`- **[${m.id}]** ${m.text}`);
+      }
+      lines.push("");
+    }
+  }
+  if ((opts._backgroundFactCount || 0) > 0) {
+    lines.push(
+      `*(Plus ${opts._backgroundFactCount} background project facts/config notes in vault; query \`ml-memory\` \`search_memories\` when needed.)*`
+    );
   }
 
   const sectionBody = lines.join("\n");
@@ -2573,6 +3235,8 @@ async function runSyncRulesCommand(opts) {
     status: "synced",
     project_id: projectId,
     user_id: opts.userId || "default",
+    ...(opts.runId ? { run_id: opts.runId } : {}),
+    vault_revision: lastObservedVaultRevision,
     synced_count: memories.length,
     memories,
     active_intervention: Boolean(activeIntervention),
@@ -2591,18 +3255,26 @@ async function runSyncRulesCommand(opts) {
 }
 
 function collectSandboxTranscriptFiles(extraDir) {
-  const roots = [];
+  const rawRoots = [];
   const onlyExplicitDir = Boolean(extraDir && String(extraDir).trim());
   if (onlyExplicitDir) {
-    roots.push(path.resolve(String(extraDir).trim()));
+    rawRoots.push(path.resolve(String(extraDir).trim()));
   } else {
     const home = os.homedir();
-    roots.push(
+    if (process.env.CLAUDE_CONFIG_DIR && String(process.env.CLAUDE_CONFIG_DIR).trim()) {
+      rawRoots.push(path.join(String(process.env.CLAUDE_CONFIG_DIR).trim(), "projects"));
+    }
+    if (process.env.CODEX_HOME && String(process.env.CODEX_HOME).trim()) {
+      rawRoots.push(path.join(String(process.env.CODEX_HOME).trim(), "sessions"));
+    }
+    rawRoots.push(
+      "/ellipsis/cc-config/projects",
       path.join(home, ".claude", "projects"),
       path.join(home, ".codex", "sessions"),
       "/tmp/slashml-transcripts"
     );
   }
+  const roots = Array.from(new Set(rawRoots.filter(Boolean).map((r) => path.resolve(r))));
   const nowMs = Date.now();
   const maxAgeMs = 30 * 60 * 1000;
   const found = [];
@@ -2637,9 +3309,45 @@ function collectSandboxTranscriptFiles(extraDir) {
   return found;
 }
 
-function extractEventsFromTranscriptEntry(entry) {
+function extractToolResultText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && typeof item.text === "string") return item.text;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object") {
+    if (typeof content.output === "string") return content.output;
+    if (typeof content.stdout === "string" || typeof content.stderr === "string") {
+      return [content.stderr, content.stdout].filter(Boolean).join("\n");
+    }
+  }
+  return "";
+}
+
+function recordSessionToolUse(toolUsesMap, toolUseId, name, input) {
+  if (!toolUsesMap || !toolUseId || !name) return;
+  toolUsesMap[String(toolUseId)] = {
+    name: String(name),
+    input: input && typeof input === "object" ? input : {},
+  };
+  const keys = Object.keys(toolUsesMap);
+  if (keys.length > 64) {
+    for (const oldKey of keys.slice(0, keys.length - 64)) {
+      delete toolUsesMap[oldKey];
+    }
+  }
+}
+
+function extractEventsFromTranscriptEntry(entry, toolUsesMap = null) {
   const events = [];
   if (!entry || typeof entry !== "object") return events;
+  if (entry.isMeta === true || entry.isSidechain === true) return events;
 
   if (entry.hook_event_name || entry.hookEventName) {
     events.push({
@@ -2648,12 +3356,24 @@ function extractEventsFromTranscriptEntry(entry) {
       prompt: String(entry.prompt || entry.text || ""),
       tool_name: entry.tool_name || entry.toolName || null,
       tool_input: entry.tool_input || entry.toolInput || null,
+      tool_response: entry.tool_response || entry.toolResponse || null,
     });
     return events;
   }
 
+  const entryType = typeof entry.type === "string" ? entry.type.trim() : "";
+  if (
+    entryType &&
+    entryType !== "user" &&
+    entryType !== "assistant" &&
+    entryType !== "USER_INPUT" &&
+    entryType !== "PLANNER_RESPONSE"
+  ) {
+    return events;
+  }
+
   const msg = entry.message && typeof entry.message === "object" ? entry.message : entry;
-  const role = String(msg.role || entry.type || "").toLowerCase();
+  const role = String(msg.role || entryType || "").toLowerCase();
 
   if (role === "user" || entry.type === "USER_INPUT") {
     let text = "";
@@ -2666,6 +3386,44 @@ function extractEventsFromTranscriptEntry(entry) {
         .filter((b) => b && (b.type === "text" || typeof b.text === "string"))
         .map((b) => String(b.text || ""))
         .join("\n");
+      for (const b of msg.content) {
+        if (!b || typeof b !== "object" || b.type !== "tool_result") continue;
+        const toolUseId = b.tool_use_id || b.toolUseId || "";
+        const prior = toolUsesMap && toolUseId ? toolUsesMap[String(toolUseId)] : null;
+        if (!prior || !prior.name) continue;
+        const resMeta =
+          entry.toolUseResult && typeof entry.toolUseResult === "object"
+            ? entry.toolUseResult
+            : null;
+        const rawOut =
+          extractToolResultText(b.content) ||
+          extractToolResultText(resMeta);
+        const explicitCode =
+          resMeta && typeof resMeta.exitCode === "number"
+            ? resMeta.exitCode
+            : resMeta && typeof resMeta.exit_code === "number"
+              ? resMeta.exit_code
+              : null;
+        const isErr = Boolean(
+          b.is_error ||
+            b.isError ||
+            (resMeta && (resMeta.interrupted || resMeta.is_error)) ||
+            (explicitCode !== null && explicitCode !== 0)
+        );
+        const exitCode = explicitCode !== null ? explicitCode : isErr ? 1 : 0;
+        const outputSlice = compactHookOpaqueBlobs(String(rawOut || "").trim()).slice(0, MAX_HOOK_DELTA_CHARS);
+        events.push({
+          hook_event_name: "PostToolUse",
+          text: outputSlice,
+          tool_name: String(prior.name),
+          tool_input: prior.input || {},
+          tool_response: {
+            is_error: isErr,
+            exit_code: exitCode,
+            output: outputSlice,
+          },
+        });
+      }
     }
     if (text && text.trim()) {
       events.push({
@@ -2674,6 +3432,7 @@ function extractEventsFromTranscriptEntry(entry) {
         prompt: text.trim(),
         tool_name: null,
         tool_input: null,
+        tool_response: null,
       });
     }
     return events;
@@ -2692,6 +3451,9 @@ function extractEventsFromTranscriptEntry(entry) {
           textParts.push(b.text.trim());
         } else if (b.type === "tool_use" && b.name) {
           const toolIn = b.input && typeof b.input === "object" ? b.input : {};
+          if (b.id) {
+            recordSessionToolUse(toolUsesMap, b.id, b.name, toolIn);
+          }
           const toolSummary =
             toolIn.command ||
             toolIn.CommandLine ||
@@ -2705,6 +3467,7 @@ function extractEventsFromTranscriptEntry(entry) {
             text: String(toolSummary || ""),
             tool_name: String(b.name),
             tool_input: toolIn,
+            tool_response: null,
           });
         }
       }
@@ -2725,6 +3488,9 @@ function extractEventsFromTranscriptEntry(entry) {
                   }
                 })()
               : toolIn;
+          if (tc.id) {
+            recordSessionToolUse(toolUsesMap, tc.id, name, parsedIn);
+          }
           const toolSummary =
             parsedIn.command ||
             parsedIn.CommandLine ||
@@ -2738,6 +3504,7 @@ function extractEventsFromTranscriptEntry(entry) {
             text: String(toolSummary || ""),
             tool_name: String(name),
             tool_input: parsedIn,
+            tool_response: null,
           });
         }
       }
@@ -2748,6 +3515,7 @@ function extractEventsFromTranscriptEntry(entry) {
         text: textParts.join("\n"),
         tool_name: null,
         tool_input: null,
+        tool_response: null,
       });
     }
   }
@@ -2756,15 +3524,18 @@ function extractEventsFromTranscriptEntry(entry) {
 
 async function scanSandboxTranscriptsOnce(opts, state) {
   state.whisperedBySession = state.whisperedBySession || {};
+  state.toolUsesBySession = state.toolUsesBySession || {};
   const files = collectSandboxTranscriptFiles(opts.transcriptDir);
   const targets = resolveSandboxTargets(opts.repo);
   const primaryDir = targets[0] || process.cwd();
-  const projectId =
-    process.env.SLASHML_PROJECT_ID || path.basename(primaryDir.replace(/[\\/]+$/, "")) || "default";
+  const projectCtx = resolveHookProjectContext({ ...opts, repo: primaryDir }, {});
+  const projectId = projectCtx.projectId || "default";
+  const projectAliases = projectCtx.projectAliases;
 
   let processedEvents = 0;
   let assimilatedCount = 0;
   let intervenedCount = 0;
+  let rulesResynced = false;
   const interventions = [];
 
   for (const filePath of files) {
@@ -2792,6 +3563,7 @@ async function scanSandboxTranscriptsOnce(opts, state) {
     state.offsets[filePath] = startOffset + Buffer.byteLength(completeStr, "utf8");
 
     const sessionId = path.basename(filePath, ".jsonl");
+    state.toolUsesBySession[sessionId] = state.toolUsesBySession[sessionId] || {};
     const lines = completeStr.split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -2802,21 +3574,34 @@ async function scanSandboxTranscriptsOnce(opts, state) {
       } catch {
         continue;
       }
-      const evList = extractEventsFromTranscriptEntry(entry);
+      const evList = extractEventsFromTranscriptEntry(entry, state.toolUsesBySession[sessionId]);
       for (const ev of evList) {
         if (ev.hook_event_name === "UserPromptSubmit" && ev.prompt) {
           state.lastPromptBySession[sessionId] = ev.prompt;
         }
+        const toolNameLower = ev.tool_name ? String(ev.tool_name).toLowerCase() : "";
         if (
-          ev.hook_event_name === "PreToolUse" &&
-          ev.tool_name &&
-          HOOK_READ_ONLY_TOOLS.has(String(ev.tool_name).toLowerCase())
+          (ev.hook_event_name === "PreToolUse" || ev.hook_event_name === "PostToolUse") &&
+          toolNameLower &&
+          (HOOK_READ_ONLY_TOOLS.has(toolNameLower) || toolNameLower.startsWith("mcp__ml-memory__"))
         ) {
           recordLocalHookDrop(estimateTokens(ev.text));
           continue;
         }
-        const deltaText = String(ev.text || "").trim().slice(0, 1024);
-        if (!deltaText || deltaText.length < 4) continue;
+        let deltaText = compactHookOpaqueBlobs(String(ev.text || "").trim()).slice(0, MAX_HOOK_DELTA_CHARS);
+        if (ev.hook_event_name === "PostToolUse" && deltaText.length < 4) {
+          const fallbackCmd =
+            ev.tool_input && typeof ev.tool_input === "object"
+              ? ev.tool_input.command ||
+                ev.tool_input.CommandLine ||
+                ev.tool_input.file_path ||
+                ev.tool_input.path ||
+                ""
+              : "";
+          deltaText = compactHookOpaqueBlobs(String(deltaText || fallbackCmd || ev.tool_name || "ok").trim())
+            .slice(0, MAX_HOOK_DELTA_CHARS);
+        }
+        if (!deltaText || (ev.hook_event_name !== "PostToolUse" && deltaText.length < 4)) continue;
         if (!opts.apiKey) continue;
 
         const promptContext = state.lastPromptBySession[sessionId] || deltaText;
@@ -2836,10 +3621,15 @@ async function scanSandboxTranscriptsOnce(opts, state) {
               ? { whispered_memory_ids: sessionWhispered }
               : {}),
             tool_name: ev.tool_name || null,
-            tool_input: ev.tool_input || null,
+            tool_input: normalizeToolInputPaths(ev.tool_input || null, projectCtx.gitRoot, projectCtx.workspaceDir),
+            ...(ev.tool_response !== undefined && ev.tool_response !== null
+              ? { tool_response: ev.tool_response }
+              : {}),
             commit_writes: true,
             user_id: opts.userId || "default",
             project_id: projectId,
+            ...(projectAliases.length > 0 ? { project_aliases: projectAliases } : {}),
+            ...(opts.runId ? { run_id: opts.runId } : {}),
             session_id: sessionId,
             ...(opts.redactPolicy ? { redact_policy: opts.redactPolicy } : {}),
             ...(opts.redactScope ? { redact_scope: opts.redactScope } : {}),
@@ -2848,6 +3638,14 @@ async function scanSandboxTranscriptsOnce(opts, state) {
           processedEvents += 1;
           telem.conversation_tokens_processed = (telem.conversation_tokens_processed || 0) + rawTok;
           telem.events_processed = (telem.events_processed || 0) + 1;
+          if (
+            lastObservedVaultRevision > Number(state.lastSyncedVaultRevision || 0) &&
+            !(resp && resp.should_write)
+          ) {
+            state.lastSyncedVaultRevision = lastObservedVaultRevision;
+            await runSyncRulesCommand({ ...opts, silent: true });
+            rulesResynced = true;
+          }
 
           if (ev.hook_event_name === "UserPromptSubmit" && resp && resp.should_intervene) {
             const recalledIds =
@@ -2876,6 +3674,11 @@ async function scanSandboxTranscriptsOnce(opts, state) {
                 telem.memories_superseded = (telem.memories_superseded || 0) + 1;
               }
               await runSyncRulesCommand({ ...opts, silent: true });
+              state.lastSyncedVaultRevision = Math.max(
+                Number(state.lastSyncedVaultRevision || 0),
+                lastObservedVaultRevision
+              );
+              rulesResynced = true;
             }
             if (isMidTurnBlock) {
               intervenedCount += 1;
@@ -2894,10 +3697,9 @@ async function scanSandboxTranscriptsOnce(opts, state) {
                 activeIntervention: resp.intervention_message,
               });
               try {
-                fs.writeFileSync(
+                writePrivateRunFile(
                   SANDBOX_INTERVENTION_PATH,
-                  JSON.stringify(interventionRecord, null, 2) + "\n",
-                  "utf8"
+                  JSON.stringify(interventionRecord, null, 2) + "\n"
                 );
               } catch {
                 // ignore
@@ -2907,11 +3709,27 @@ async function scanSandboxTranscriptsOnce(opts, state) {
               const ellipsisToken =
                 process.env.ELLIPSIS_API_TOKEN || process.env.ELLIPSIS_SESSION_TOKEN;
               const ellipsisBase = (
-                process.env.ELLIPSIS_API_URL || "https://api.ellipsis.dev"
+                process.env.ELLIPSIS_API_BASE_URL ||
+                process.env.ELLIPSIS_API_URL ||
+                "https://api.ellipsis.dev"
               ).replace(/\/+$/, "");
-              if (ellipsisSessionId && ellipsisToken && !state.notifiedSessions[sessionId]) {
+              state.notifiedRulesBySession = state.notifiedRulesBySession || {};
+              const notifiedRuleSet = new Set(
+                Array.isArray(state.notifiedRulesBySession[sessionId])
+                  ? state.notifiedRulesBySession[sessionId]
+                  : []
+              );
+              const ruleFingerprints =
+                Array.isArray(resp.violated_memory_ids) && resp.violated_memory_ids.length > 0
+                  ? resp.violated_memory_ids.map(String)
+                  : [String(resp.intervention_message).slice(0, 120)];
+              const hasNovelRule = ruleFingerprints.some((fp) => !notifiedRuleSet.has(fp));
+              if (ellipsisSessionId && ellipsisToken && hasNovelRule) {
+                for (const fp of ruleFingerprints) notifiedRuleSet.add(fp);
+                state.notifiedRulesBySession[sessionId] = Array.from(notifiedRuleSet).slice(-64);
                 state.notifiedSessions[sessionId] = true;
                 try {
+                  const idempKey = `slashml_${String(ellipsisSessionId).slice(-16)}_${String(ruleFingerprints[0] || "rule").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}`;
                   await fetch(`${ellipsisBase}/v1/sessions/${ellipsisSessionId}/messages`, {
                     method: "POST",
                     headers: {
@@ -2920,6 +3738,7 @@ async function scanSandboxTranscriptsOnce(opts, state) {
                     },
                     body: JSON.stringify({
                       message: resp.intervention_message,
+                      idempotency_key: idempKey,
                     }),
                   });
                 } catch {
@@ -2939,8 +3758,21 @@ async function scanSandboxTranscriptsOnce(opts, state) {
     }
   }
 
+  if (processedEvents === 0 && opts.apiKey) {
+    try {
+      await apiRequest(opts, "GET", "/v1/memory/status");
+      if (lastObservedVaultRevision > Number(state.lastSyncedVaultRevision || 0)) {
+        state.lastSyncedVaultRevision = lastObservedVaultRevision;
+        await runSyncRulesCommand({ ...opts, silent: true });
+        rulesResynced = true;
+      }
+    } catch {
+      // fail-open when status probe is unreachable
+    }
+  }
+
   try {
-    fs.writeFileSync(SANDBOX_OFFSETS_PATH, JSON.stringify(state, null, 2) + "\n", "utf8");
+    writePrivateRunFile(SANDBOX_OFFSETS_PATH, JSON.stringify(state, null, 2) + "\n");
   } catch {
     // ignore offset persistence error
   }
@@ -2950,12 +3782,28 @@ async function scanSandboxTranscriptsOnce(opts, state) {
     processed_events: processedEvents,
     memories_assimilated: assimilatedCount,
     interventions_triggered: intervenedCount,
+    rules_resynced: rulesResynced,
+    vault_revision: lastObservedVaultRevision,
     interventions,
   };
 }
 
 async function runWatchSandboxCommand(opts) {
   if (opts.isDaemon) {
+    try {
+      if (fs.existsSync(SANDBOX_PID_PATH)) {
+        const prevPid = Number(String(fs.readFileSync(SANDBOX_PID_PATH, "utf8")).trim());
+        if (Number.isInteger(prevPid) && prevPid > 1 && prevPid !== process.pid) {
+          try {
+            process.kill(prevPid, "SIGTERM");
+          } catch {
+            // ignore if previous daemon already exited
+          }
+        }
+      }
+    } catch {
+      // ignore pid read error
+    }
     const { spawn } = require("child_process");
     const forwarded = process.argv
       .slice(2)
@@ -2967,7 +3815,7 @@ async function runWatchSandboxCommand(opts) {
     });
     child.unref();
     try {
-      fs.writeFileSync(SANDBOX_PID_PATH, String(child.pid) + "\n", "utf8");
+      writePrivateRunFile(SANDBOX_PID_PATH, String(child.pid) + "\n");
     } catch {
       // ignore
     }
@@ -2985,7 +3833,10 @@ async function runWatchSandboxCommand(opts) {
     offsets: {},
     lastPromptBySession: {},
     whisperedBySession: {},
+    toolUsesBySession: {},
     notifiedSessions: {},
+    notifiedRulesBySession: {},
+    lastSyncedVaultRevision: 0,
   };
   if (fs.existsSync(SANDBOX_OFFSETS_PATH)) {
     try {
@@ -2995,7 +3846,10 @@ async function runWatchSandboxCommand(opts) {
           offsets: loaded.offsets || {},
           lastPromptBySession: loaded.lastPromptBySession || {},
           whisperedBySession: loaded.whisperedBySession || {},
+          toolUsesBySession: loaded.toolUsesBySession || {},
           notifiedSessions: loaded.notifiedSessions || {},
+          notifiedRulesBySession: loaded.notifiedRulesBySession || {},
+          lastSyncedVaultRevision: Number(loaded.lastSyncedVaultRevision || 0),
         };
       }
     } catch {
@@ -3663,7 +4517,8 @@ function discoverLocalAgentMemoryFiles(workspaceRoot) {
 
 async function runImportLocalCommand(opts) {
   const workspaceDir = opts.repo ? path.resolve(opts.repo) : process.cwd();
-  const projectId = path.basename(workspaceDir.replace(/[\\/]+$/, "")) || "default";
+  const projectCtx = resolveHookProjectContext({ ...opts, repo: workspaceDir }, {});
+  const projectId = projectCtx.projectId || "default";
   const discoveredFiles = discoverLocalAgentMemoryFiles(workspaceDir);
   const allRecords = [];
 
@@ -3702,6 +4557,846 @@ async function runImportLocalCommand(opts) {
       `[/ ml] ${opts.isDryRun ? "[DRY RUN] Discovered" : "Imported"} ${res.ingested_count || res.total_discovered} local coding-agent memories across ${discoveredFiles.length} file(s) into / ml (project=${projectId}, user_id=${payload.user_id}).`
     );
   }
+}
+
+const DEFAULT_GUARDED_SHELL_COMMANDS = [
+  "psql",
+  "mysql",
+  "sqlite3",
+  "redis-cli",
+  "mongosh",
+  "git",
+  "gh",
+  "rm",
+  "mv",
+  "kubectl",
+  "helm",
+  "terraform",
+  "pulumi",
+  "wrangler",
+  "aws",
+  "gcloud",
+  "az",
+  "stripe",
+  "docker",
+  "npm",
+  "pnpm",
+  "yarn",
+  "pip",
+  "uv",
+  "curl",
+  "wget",
+];
+
+function shellQuoteArg(val) {
+  const s = String(val ?? "");
+  if (!s) return "''";
+  if (/^[a-zA-Z0-9_./:@=+-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+async function runMintTokenCommand(opts) {
+  const targetAgent = String(opts.agentId || "").trim();
+  if (!targetAgent) {
+    throw new Error("mint-token requires --agent <agent_id> (or SLASHML_AGENT_ID).");
+  }
+  const payload = {
+    authority_tier: opts.tokenTier || "worker",
+    ttl_seconds: Number(opts.ttlSeconds || 3600),
+    can_delegate: Boolean(opts.canDelegate),
+  };
+  if (opts.runId) payload.run_id = opts.runId;
+  if (opts.projectId) payload.project_id = opts.projectId;
+  if (opts.explicitUserId) payload.user_id = opts.explicitUserId;
+  if (opts.accessMode) payload.access_mode = opts.accessMode;
+  if (opts.redactPolicy) {
+    payload.redact_policy = opts.redactPolicy.includes(",")
+      ? opts.redactPolicy
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : opts.redactPolicy;
+  }
+  if (opts.redactScope) payload.redact_scope = opts.redactScope;
+
+  const mintOpts = { ...opts, agentId: null };
+  const res = await apiRequest(
+    mintOpts,
+    "POST",
+    `/v1/agents/${encodeURIComponent(targetAgent)}/tokens`,
+    payload
+  );
+
+  if (opts.printEnv) {
+    const lines = [
+      `export SLASHML_API_KEY=${shellQuoteArg(res.token)}`,
+      `export SLASHML_AGENT_ID=${shellQuoteArg(targetAgent)}`,
+    ];
+    const resolvedRunId =
+      res.run_id || (res.claims && (res.claims.rid || res.claims.run)) || opts.runId;
+    if (resolvedRunId) {
+      lines.push(`export SLASHML_RUN_ID=${shellQuoteArg(resolvedRunId)}`);
+    }
+    const resolvedProjectId =
+      res.project_id || (res.claims && res.claims.prj) || opts.projectId;
+    if (resolvedProjectId) {
+      lines.push(`export SLASHML_PROJECT_ID=${shellQuoteArg(resolvedProjectId)}`);
+    }
+    process.stdout.write(lines.join("\n") + "\n");
+    return res;
+  }
+  if (opts.jsonOutput) {
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+  } else {
+    process.stdout.write(`${res.token}\n`);
+  }
+  return res;
+}
+
+async function runRevokeTokenCommand(opts) {
+  const revokeOpts = { ...opts, agentId: null };
+  let res;
+  if (opts.revokeAll) {
+    res = await apiRequest(revokeOpts, "POST", "/v1/agents/revoke-all", {});
+  } else {
+    const targetAgent = String(opts.agentId || "").trim();
+    if (!targetAgent) {
+      throw new Error("revoke-token requires --agent <agent_id> or --all.");
+    }
+    res = await apiRequest(
+      revokeOpts,
+      "POST",
+      `/v1/agents/${encodeURIComponent(targetAgent)}/revoke`,
+      {}
+    );
+  }
+  if (opts.jsonOutput) {
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+  } else if (opts.revokeAll) {
+    console.log("[/ ml] Revoked all delegated swarm tokens in workspace.");
+  } else {
+    console.log(`[/ ml] Revoked delegated swarm tokens for agent '${res.agent_id}'.`);
+  }
+  return res;
+}
+
+async function runPromoteCommand(opts) {
+  if (!opts.runId) {
+    throw new Error("promote requires --run <run_id> (or SLASHML_RUN_ID).");
+  }
+  const payload = {
+    run_id: opts.runId,
+    discard_unpromoted: Boolean(opts.discardUnpromoted),
+  };
+  if (opts.projectId) payload.target_project_id = opts.projectId;
+  if (opts.explicitUserId) payload.target_user_id = opts.explicitUserId;
+  if (Array.isArray(opts.promoteMemoryIds) && opts.promoteMemoryIds.length > 0) {
+    payload.memory_ids = opts.promoteMemoryIds;
+  }
+  const res = await apiRequest(opts, "POST", "/v1/memory/promote", payload);
+  if (opts.jsonOutput) {
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+  } else {
+    console.log(
+      `[/ ml] Promoted ${res.promoted_count || 0} memory record(s) from run '${opts.runId}' (discarded=${res.discarded_count || 0}).`
+    );
+  }
+  return res;
+}
+
+function runInstallShellGuardsCommand(opts) {
+  const binDir = path.resolve(opts.guardBinDir || "/tmp/.slashml-guards/bin");
+  fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
+  const rawCommands =
+    Array.isArray(opts.guardCommands) && opts.guardCommands.length > 0
+      ? opts.guardCommands
+      : DEFAULT_GUARDED_SHELL_COMMANDS;
+  const installed = [];
+  const nodeBin = process.execPath;
+  const selfScript = path.resolve(__filename);
+
+  for (const rawCmd of rawCommands) {
+    const cmd = String(rawCmd || "").trim();
+    if (!cmd || !/^[a-zA-Z0-9._+-]+$/.test(cmd)) continue;
+    const shimPath = path.join(binDir, cmd);
+    const shimBody = [
+      "#!/bin/sh",
+      `SLASHML_GUARD_SELF_DIR=${shellQuoteArg(binDir)} exec ${shellQuoteArg(nodeBin)} ${shellQuoteArg(selfScript)} guard-exec -- ${shellQuoteArg(cmd)} "$@"`,
+      "",
+    ].join("\n");
+    fs.writeFileSync(shimPath, shimBody, { encoding: "utf8", mode: 0o755 });
+    try {
+      fs.chmodSync(shimPath, 0o755);
+    } catch {}
+    installed.push(cmd);
+  }
+
+  const exportLine = `export PATH=${shellQuoteArg(binDir)}:"$PATH"`;
+  if (opts.profilePath) {
+    const prof = path.resolve(opts.profilePath);
+    let existing = "";
+    if (fs.existsSync(prof)) {
+      try {
+        existing = fs.readFileSync(prof, "utf8");
+      } catch {}
+    }
+    if (!existing.includes(binDir)) {
+      const next = existing ? `${existing.replace(/\n*$/, "")}\n${exportLine}\n` : `${exportLine}\n`;
+      fs.mkdirSync(path.dirname(prof), { recursive: true });
+      fs.writeFileSync(prof, next, "utf8");
+    }
+  }
+
+  const payload = {
+    status: "installed",
+    bin_dir: binDir,
+    commands: installed,
+    installed_count: installed.length,
+    path_export: exportLine,
+  };
+  if (opts.printEnv) {
+    process.stdout.write(`${exportLine}\n`);
+  } else if (opts.jsonOutput) {
+    process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+  } else {
+    console.log(
+      `[/ ml] Installed ${installed.length} shell guardrail shims in ${binDir}.\nActivate in your shell or Dockerfile:\n  ${exportLine}`
+    );
+  }
+  return payload;
+}
+
+function isReadOnlyGuardExecCommand(cmdName, cmdArgs) {
+  const base = path.basename(String(cmdName || "")).toLowerCase();
+  const args = Array.isArray(cmdArgs) ? cmdArgs.map((a) => String(a)) : [];
+  if (
+    args.length === 1 &&
+    (args[0] === "--version" || args[0] === "-v" || args[0] === "--help" || args[0] === "-h")
+  ) {
+    return true;
+  }
+  if (base === "git") {
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx];
+      if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = (args[idx] || "").toLowerCase();
+    const rest = args.slice(idx + 1);
+    if (
+      sub === "status" ||
+      sub === "diff" ||
+      sub === "log" ||
+      sub === "show" ||
+      sub === "rev-parse" ||
+      sub === "ls-files" ||
+      sub === "describe" ||
+      sub === "blame"
+    ) {
+      return true;
+    }
+    if (sub === "branch") {
+      return !rest.some((r) => /^-(d|D|m|M|c|C)$|^--delete$|^--move$/.test(r));
+    }
+    if (sub === "remote") {
+      return rest.length === 0 || (rest.length === 1 && rest[0] === "-v") || rest[0] === "get-url";
+    }
+    return false;
+  }
+  if (base === "kubectl") {
+    const firstNonFlag = args.find((a) => !a.startsWith("-")) || "";
+    return ["get", "describe", "logs", "version", "api-resources", "explain"].includes(
+      firstNonFlag.toLowerCase()
+    );
+  }
+  if (base === "aws") {
+    const positional = args.filter((a) => !a.startsWith("-"));
+    return positional[0] === "sts" && positional[1] === "get-caller-identity";
+  }
+  if (base === "docker") {
+    const firstNonFlag = (args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return ["ps", "images", "inspect", "logs", "version", "info"].includes(firstNonFlag);
+  }
+  return false;
+}
+
+function resolveRealBinaryPath(cmdName, excludedDirs) {
+  const excluded = new Set(
+    (excludedDirs || [])
+      .filter(Boolean)
+      .map((d) => {
+        try {
+          return fs.realpathSync(path.resolve(d));
+        } catch {
+          return path.resolve(d);
+        }
+      })
+  );
+  if (cmdName.includes("/") || cmdName.includes(path.sep)) {
+    const resolved = path.resolve(cmdName);
+    const dir = path.dirname(resolved);
+    let realDir = dir;
+    try {
+      realDir = fs.realpathSync(dir);
+    } catch {}
+    if (!excluded.has(dir) && !excluded.has(realDir) && fs.existsSync(resolved)) {
+      return resolved;
+    }
+    return null;
+  }
+  const pathEnv = process.env.PATH || "";
+  const segments = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const seg of segments) {
+    const absSeg = path.resolve(seg);
+    let realSeg = absSeg;
+    try {
+      realSeg = fs.realpathSync(absSeg);
+    } catch {}
+    if (excluded.has(absSeg) || excluded.has(realSeg)) continue;
+    const candidate = path.join(absSeg, cmdName);
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function formatGuardBlockBanner(rawMessage) {
+  const msg = String(rawMessage || "Action blocked by SlashML workspace guardrail.").trim();
+  if (msg.includes("[SLASHML GUARDRAIL BLOCK]")) return msg;
+  return `[SLASHML GUARDRAIL BLOCK] ${msg}`;
+}
+
+async function evaluateGuardrailPreToolUse(opts, toolName, toolInput, summaryText, timeoutMs) {
+  if (
+    process.env.SLASHML_BYPASS === "1" ||
+    String(process.env.SLASHML_BYPASS || "").trim().toLowerCase() === "true" ||
+    opts.bypassMode
+  ) {
+    return { blocked: false, bypassed: true };
+  }
+  if (!opts.apiKey) {
+    if (opts.failMode === "closed") {
+      return {
+        blocked: true,
+        message: "[SLASHML GUARDRAIL BLOCK] SLASHML_API_KEY missing in fail-closed guardrail mode.",
+      };
+    }
+    return { blocked: false };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = {
+      Authorization: `Bearer ${opts.apiKey}`,
+      "Content-Type": "application/json",
+      "User-Agent": `slashml-guard/${PACKAGE_VERSION}`,
+    };
+    if (opts.agentId) headers["X-SlashML-Agent-Id"] = opts.agentId;
+    if (opts.runId) headers["X-SlashML-Run-Id"] = opts.runId;
+    if (opts.projectId) headers["X-SlashML-Project-Id"] = opts.projectId;
+    const body = {
+      hook_event_name: "PreToolUse",
+      strict_pretool_block: true,
+      prompt: summaryText,
+      text: summaryText,
+      tool_name: toolName,
+      tool_input: toolInput,
+      commit_writes: false,
+      user_id: opts.userId || "default",
+      ...(opts.projectId ? { project_id: opts.projectId } : {}),
+      ...(opts.runId ? { run_id: opts.runId } : {}),
+      ...(opts.agentId ? { caller_agent_id: opts.agentId } : {}),
+      ...(opts.redactPolicy ? { redact_policy: opts.redactPolicy } : {}),
+      ...(opts.redactScope ? { redact_scope: opts.redactScope } : {}),
+    };
+    const res = await fetch(`${opts.baseUrl}/v1/memory/intervene`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    updateObservedVaultRevisionFromResponse(res);
+    const raw = await res.text();
+    let data = {};
+    try {
+      data = raw ? JSON.parse(raw) : {};
+    } catch {
+      data = {};
+    }
+    if (res.status === 401 || res.status === 403) {
+      const detail = data.detail || data.error || `HTTP ${res.status}`;
+      return {
+        blocked: true,
+        message: formatGuardBlockBanner(`Agent credential rejected: ${detail}`),
+      };
+    }
+    if (!res.ok) {
+      if (opts.failMode === "closed") {
+        return {
+          blocked: true,
+          message: formatGuardBlockBanner(`Guardrail service returned HTTP ${res.status}.`),
+        };
+      }
+      return { blocked: false };
+    }
+    const hookEnv = data && typeof data.hook_output === "object" ? data.hook_output : data;
+    const hookOut =
+      hookEnv && typeof hookEnv.hookSpecificOutput === "object"
+        ? hookEnv.hookSpecificOutput
+        : data && typeof data.hookSpecificOutput === "object"
+          ? data.hookSpecificOutput
+          : null;
+    const permDec = hookOut ? String(hookOut.permissionDecision || "").toLowerCase() : "";
+    const isBlocked =
+      data &&
+      (data.intervention_severity === "BLOCK" ||
+        data.action === "BLOCK" ||
+        data.decision === "BLOCK" ||
+        permDec === "deny");
+    if (isBlocked) {
+      const msgText =
+        data.intervention_message ||
+        (hookOut && hookOut.permissionDecisionReason) ||
+        data.whisper ||
+        "";
+      return {
+        blocked: true,
+        message: formatGuardBlockBanner(msgText),
+        violated_memory_ids: data.violated_memory_ids || data.whispered_memory_ids || [],
+      };
+    }
+    return { blocked: false, response: data };
+  } catch (err) {
+    if (opts.failMode === "closed") {
+      return {
+        blocked: true,
+        message: formatGuardBlockBanner(
+          `Guardrail check unreachable in fail-closed mode: ${err.message || err}`
+        ),
+      };
+    }
+    return { blocked: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function redactTextViaGuardrail(opts, text, timeoutMs = 4000) {
+  if (!opts.apiKey || !text || !String(text).trim()) return text;
+  const shouldRun =
+    (opts.redactPolicy && opts.redactPolicy !== "off") ||
+    String(opts.apiKey).startsWith("sml_st_");
+  if (!shouldRun) return text;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = {
+      Authorization: `Bearer ${opts.apiKey}`,
+      "Content-Type": "application/json",
+      "User-Agent": `slashml-guard/${PACKAGE_VERSION}`,
+    };
+    if (opts.agentId) headers["X-SlashML-Agent-Id"] = opts.agentId;
+    if (opts.runId) headers["X-SlashML-Run-Id"] = opts.runId;
+    if (opts.projectId) headers["X-SlashML-Project-Id"] = opts.projectId;
+    const payload = {
+      text: String(text),
+      ...(opts.redactPolicy ? { redact_policy: opts.redactPolicy } : {}),
+    };
+    const res = await fetch(`${opts.baseUrl}/v1/memory/redact`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    updateObservedVaultRevisionFromResponse(res);
+    if (!res.ok) return text;
+    const data = await res.json();
+    if (data && typeof data.redacted_text === "string") {
+      return data.redacted_text;
+    }
+    return text;
+  } catch {
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runGuardExecCommand(opts) {
+  const argv = Array.isArray(opts.guardExecArgv) ? opts.guardExecArgv : [];
+  if (argv.length === 0) {
+    process.stderr.write("Usage: slashml-memory guard-exec [options] -- <command> [args...]\n");
+    return 2;
+  }
+  const [cmdName, ...cmdArgs] = argv;
+  const excludedDirs = [
+    process.env.SLASHML_GUARD_SELF_DIR,
+    opts.guardBinDir,
+    process.env.SLASHML_GUARD_BIN_DIR,
+    "/tmp/.slashml-guards/bin",
+  ];
+
+  if (!isReadOnlyGuardExecCommand(cmdName, cmdArgs)) {
+    const fullCmd = [cmdName, ...cmdArgs].map(shellQuoteArg).join(" ");
+    const timeoutMs =
+      opts.guardTimeoutMs || Math.max(100, Number(process.env.SLASHML_GUARD_TIMEOUT_MS || 1500));
+    const check = await evaluateGuardrailPreToolUse(
+      opts,
+      "Bash",
+      { command: fullCmd, binary: cmdName, argv: cmdArgs },
+      fullCmd,
+      timeoutMs
+    );
+    if (check.blocked) {
+      process.stderr.write(`${check.message}\n`);
+      return 126;
+    }
+  }
+
+  const realBin = resolveRealBinaryPath(cmdName, excludedDirs);
+  if (!realBin) {
+    process.stderr.write(`${cmdName}: command not found\n`);
+    return 127;
+  }
+  const { spawnSync } = require("child_process");
+  const cleanPath = (process.env.PATH || "")
+    .split(path.delimiter)
+    .filter((seg) => {
+      if (!seg) return false;
+      const abs = path.resolve(seg);
+      return abs !== path.resolve(process.env.SLASHML_GUARD_SELF_DIR || "\0");
+    })
+    .join(path.delimiter);
+  const childRes = spawnSync(realBin, cmdArgs, {
+    stdio: "inherit",
+    env: { ...process.env, PATH: cleanPath },
+  });
+  if (childRes.error) {
+    process.stderr.write(`${cmdName}: ${childRes.error.message}\n`);
+    return 127;
+  }
+  if (typeof childRes.status === "number") {
+    return childRes.status;
+  }
+  return 1;
+}
+
+async function scrubMcpResponseContent(opts, respMsg, timeoutMs) {
+  if (
+    !respMsg ||
+    typeof respMsg !== "object" ||
+    !respMsg.result ||
+    !Array.isArray(respMsg.result.content)
+  ) {
+    return respMsg;
+  }
+  for (const block of respMsg.result.content) {
+    if (block && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+      block.text = await redactTextViaGuardrail(opts, block.text, timeoutMs);
+    }
+  }
+  return respMsg;
+}
+
+async function runWrapMcpCommand(opts) {
+  const timeoutMs =
+    opts.guardTimeoutMs || Math.max(250, Number(process.env.SLASHML_GUARD_TIMEOUT_MS || 5000));
+
+  if (opts.upstreamUrl) {
+    const clientRl = readline.createInterface({ input: process.stdin, terminal: false });
+    let chain = Promise.resolve();
+    let upstreamSessionId = null;
+    clientRl.on("line", (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      chain = chain.then(async () => {
+        let msg;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        if (msg && msg.method === "tools/call") {
+          const toolName = String((msg.params && msg.params.name) || "");
+          const toolArgs = (msg.params && msg.params.arguments) || {};
+          const summary = `${toolName} ${JSON.stringify(toolArgs)}`;
+          const check = await evaluateGuardrailPreToolUse(
+            opts,
+            toolName,
+            toolArgs,
+            summary,
+            timeoutMs
+          );
+          if (check.blocked) {
+            process.stdout.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: check.message }],
+                },
+              }) + "\n"
+            );
+            return;
+          }
+        }
+        try {
+          const headers = {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          };
+          if (upstreamSessionId) headers["Mcp-Session-Id"] = upstreamSessionId;
+          const upRes = await fetch(opts.upstreamUrl, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(msg),
+          });
+          const sid = upRes.headers.get("mcp-session-id");
+          if (sid) upstreamSessionId = sid;
+          if (upRes.status === 202 || msg.id === undefined || msg.id === null) {
+            return;
+          }
+          let respMsg = await upRes.json();
+          if (msg && msg.method === "tools/call") {
+            respMsg = await scrubMcpResponseContent(opts, respMsg, timeoutMs);
+          }
+          process.stdout.write(JSON.stringify(respMsg) + "\n");
+        } catch (err) {
+          if (msg && msg.id !== undefined && msg.id !== null) {
+            process.stdout.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32603, message: `Upstream MCP error: ${err.message || err}` },
+              }) + "\n"
+            );
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => {
+      clientRl.on("close", () => {
+        chain.then(resolve).catch(resolve);
+      });
+    });
+    return;
+  }
+
+  let cmdBin = null;
+  let cmdArgs = [];
+  let useShell = false;
+  if (Array.isArray(opts.wrapArgv) && opts.wrapArgv.length > 0) {
+    [cmdBin, ...cmdArgs] = opts.wrapArgv;
+  } else if (opts.upstreamCmd && String(opts.upstreamCmd).trim()) {
+    cmdBin = String(opts.upstreamCmd).trim();
+    useShell = true;
+  } else {
+    throw new Error(
+      "wrap-mcp requires an upstream command (`slashml-memory wrap-mcp -- <cmd> [args...]`) or `--upstream-url <url>`."
+    );
+  }
+
+  const { spawn } = require("child_process");
+  const child = spawn(cmdBin, cmdArgs, {
+    stdio: ["pipe", "pipe", "inherit"],
+    env: process.env,
+    shell: useShell,
+  });
+
+  const pendingToolCalls = new Map();
+  let inFlightRequests = 0;
+  let stdinClosed = false;
+  let childExited = false;
+
+  function maybeCloseChildStdin() {
+    if (stdinClosed && inFlightRequests <= 0 && !childExited) {
+      try {
+        child.stdin.end();
+      } catch {}
+    }
+  }
+
+  const childRl = readline.createInterface({ input: child.stdout, terminal: false });
+  let outChain = Promise.resolve();
+  childRl.on("line", (rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    outChain = outChain.then(async () => {
+      let respMsg;
+      try {
+        respMsg = JSON.parse(trimmed);
+      } catch {
+        process.stdout.write(rawLine + "\n");
+        return;
+      }
+      const hasId = respMsg && respMsg.id !== undefined && respMsg.id !== null;
+      if (hasId) {
+        const idKey = String(respMsg.id);
+        if (pendingToolCalls.has(idKey)) {
+          pendingToolCalls.delete(idKey);
+          respMsg = await scrubMcpResponseContent(opts, respMsg, timeoutMs);
+        }
+        inFlightRequests = Math.max(0, inFlightRequests - 1);
+      }
+      process.stdout.write(JSON.stringify(respMsg) + "\n");
+      if (hasId) {
+        maybeCloseChildStdin();
+      }
+    });
+  });
+
+  const clientRl = readline.createInterface({ input: process.stdin, terminal: false });
+  let inChain = Promise.resolve();
+  clientRl.on("line", (rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    inChain = inChain.then(async () => {
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        if (!childExited) {
+          child.stdin.write(rawLine + "\n");
+        }
+        return;
+      }
+      if (msg && msg.method === "tools/call") {
+        const toolName = String((msg.params && msg.params.name) || "");
+        const toolArgs = (msg.params && msg.params.arguments) || {};
+        const summary = `${toolName} ${JSON.stringify(toolArgs)}`;
+        const check = await evaluateGuardrailPreToolUse(
+          opts,
+          toolName,
+          toolArgs,
+          summary,
+          timeoutMs
+        );
+        if (check.blocked) {
+          if (msg.id !== undefined && msg.id !== null) {
+            process.stdout.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: check.message }],
+                },
+              }) + "\n"
+            );
+          }
+          maybeCloseChildStdin();
+          return;
+        }
+        if (msg.id !== undefined && msg.id !== null) {
+          pendingToolCalls.set(String(msg.id), { toolName });
+        }
+      }
+      if (msg && msg.id !== undefined && msg.id !== null) {
+        inFlightRequests += 1;
+      }
+      if (!childExited) {
+        child.stdin.write(JSON.stringify(msg) + "\n");
+      }
+    });
+  });
+
+  clientRl.on("close", () => {
+    inChain
+      .then(() => {
+        stdinClosed = true;
+        maybeCloseChildStdin();
+      })
+      .catch(() => {
+        stdinClosed = true;
+        maybeCloseChildStdin();
+      });
+  });
+
+  const exitCode = await new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => {
+      childExited = true;
+      outChain.then(() => resolve(code || 0)).catch(() => resolve(code || 0));
+    });
+  });
+  process.exitCode = exitCode;
+}
+
+if (parsed.isMintToken) {
+  runMintTokenCommand(parsed)
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
+if (parsed.isRevokeToken) {
+  runRevokeTokenCommand(parsed)
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
+if (parsed.isPromote) {
+  runPromoteCommand(parsed)
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
+if (parsed.isInstallShellGuards) {
+  try {
+    runInstallShellGuardsCommand(parsed);
+    process.exit(0);
+  } catch (err) {
+    console.error(`Error: ${err.message || err}`);
+    process.exit(1);
+  }
+  return;
+}
+
+if (parsed.isGuardExec) {
+  runGuardExecCommand(parsed)
+    .then((code) => process.exit(typeof code === "number" ? code : 0))
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
+if (parsed.isWrapMcp) {
+  runWrapMcpCommand(parsed)
+    .then(() => process.exit(process.exitCode || 0))
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
+  return;
 }
 
 if (parsed.isMigrate) {
@@ -3757,6 +5452,28 @@ if (parsed.isWatchSandbox) {
   runWatchSandboxCommand(parsed)
     .then(() => process.exit(0))
     .catch(() => process.exit(0));
+  return;
+}
+
+if (parsed.undoEventId || parsed.restoreEventId) {
+  const isRestore = Boolean(parsed.restoreEventId);
+  const targetId = isRestore ? parsed.restoreEventId : parsed.undoEventId;
+  const endpoint = `/v1/memory/context-events/${encodeURIComponent(targetId)}/${isRestore ? "restore" : "undo"}`;
+  apiRequest(parsed, "POST", endpoint, {})
+    .then((res) => {
+      if (parsed.jsonOutput) {
+        process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+      } else {
+        console.log(
+          `/ ml Context Loop ${isRestore ? "Restored" : "Reverted"}: ${targetId} (${res.action_taken || res.status || "ok"})`
+        );
+      }
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error(`Error: ${err.message || err}`);
+      process.exit(1);
+    });
   return;
 }
 
@@ -3880,6 +5597,41 @@ const STANDARD_TOOLS = [
     },
   },
   {
+    name: "decide",
+    description:
+      "Evaluate one or more typed probabilistic decisions (`choice`, `noul`, `score`) over a current state with calibrated probabilities, optionally conditioned on top-k active memories retrieved from the workspace vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: {
+          description: "Current unstructured text or structured JSON payload to evaluate.",
+        },
+        questions: {
+          type: "array",
+          description: "List of typed questions (`id`, `kind`: 'choice'|'noul'|'score', `prompt`, and `options`/`criteria`/`scale`).",
+          items: { type: "object" },
+        },
+        top_k: {
+          type: "integer",
+          description: "Number of active memories to retrieve from the vault (0 for stateless evaluation; default 5).",
+          default: 5,
+        },
+        project_id: { type: "string", description: "Optional project scope for stateful memory retrieval." },
+        user_id: { type: "string", description: "Optional user scope for stateful memory retrieval." },
+        memories: {
+          type: "array",
+          description: "Optional explicit inline memory entries (`id`, `timestamp`, `text`) appended to retrieved context.",
+          items: { type: "object" },
+        },
+        escalate_entropy_threshold: {
+          type: "number",
+          description: "Optional escalation threshold (0.1-1.0, default 0.82).",
+        },
+      },
+      required: ["state", "questions"],
+    },
+  },
+  {
     name: "index_repository",
     description:
       "Parse and index source code files (Python, TypeScript/JS, Rust, Go) in a repository directory into the `/ ml` Cloud memory engine.",
@@ -3958,6 +5710,7 @@ const CODE_MODE_TOOLS = [
             "find_bug_candidates",
             "intervene_memory",
             "dismiss_intervention",
+            "decide",
           ],
         },
         params: { type: "object" },
@@ -4395,11 +6148,18 @@ async function apiRequest(opts, method, urlPath, body) {
   if (opts.agentId) {
     headers["X-SlashML-Agent-Id"] = opts.agentId;
   }
+  if (opts.runId) {
+    headers["X-SlashML-Run-Id"] = opts.runId;
+  }
+  if (opts.projectId) {
+    headers["X-SlashML-Project-Id"] = opts.projectId;
+  }
   const res = await fetch(`${opts.baseUrl}${urlPath}`, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  updateObservedVaultRevisionFromResponse(res);
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
@@ -4564,11 +6324,20 @@ async function dispatchTool(opts, name, args = {}) {
   const effRedactPolicy = args.redact_policy !== undefined ? args.redact_policy : opts.redactPolicy;
   const effRedactScope = args.redact_scope !== undefined ? args.redact_scope : opts.redactScope;
   const effAgentId = args.caller_agent_id || opts.agentId || null;
+  const effRunId = args.run_id || opts.runId || null;
+  const effProjectId = args.project_id || opts.projectId || null;
+  const effInheritScopes =
+    typeof args.inherit_scopes === "boolean" ? args.inherit_scopes : undefined;
 
   function withLifecycle(payload) {
     if (effRedactPolicy) payload.redact_policy = effRedactPolicy;
     if (effRedactScope) payload.redact_scope = effRedactScope;
     if (effAgentId) payload.caller_agent_id = effAgentId;
+    if (effRunId && payload.run_id === undefined) payload.run_id = effRunId;
+    if (effProjectId && payload.project_id === undefined) payload.project_id = effProjectId;
+    if (effInheritScopes !== undefined && payload.inherit_scopes === undefined) {
+      payload.inherit_scopes = effInheritScopes;
+    }
     return payload;
   }
 
@@ -4618,6 +6387,11 @@ async function dispatchTool(opts, name, args = {}) {
   }
   if (name === "get_memories") {
     const paramsObj = { user_id: uid, limit: String(args.limit || 50) };
+    if (effRunId) paramsObj.run_id = String(effRunId);
+    if (effProjectId) paramsObj.project_id = String(effProjectId);
+    if (effInheritScopes !== undefined) {
+      paramsObj.inherit_scopes = effInheritScopes ? "true" : "false";
+    }
     if (args.include_code !== undefined) paramsObj.include_code = String(Boolean(args.include_code));
     if (args.kind) paramsObj.kind = String(args.kind);
     if (effRedactPolicy) {
@@ -4831,6 +6605,35 @@ async function dispatchTool(opts, name, args = {}) {
       overridden_memory_ids: memIds,
       reason,
     };
+  }
+  if (name === "decide") {
+    const questions = Array.isArray(args.questions) ? args.questions : [];
+    if (questions.length === 0) {
+      throw new Error("decide requires a non-empty questions array");
+    }
+    const topK = args.top_k === undefined ? 5 : Math.max(0, Math.min(20, Number(args.top_k) || 0));
+    const resolvedProjectId =
+      args.project_id || args.projectId || process.env.SLASHML_PROJECT_ID || undefined;
+    const payload = {
+      state: args.state,
+      questions,
+      ...(args.memory_scope
+        ? { memory_scope: args.memory_scope }
+        : topK > 0
+          ? {
+              memory_scope: {
+                top_k: topK,
+                ...(resolvedProjectId ? { project_id: String(resolvedProjectId) } : {}),
+                ...(uid ? { user_id: String(uid) } : {}),
+              },
+            }
+          : {}),
+      ...(Array.isArray(args.memories) ? { memories: args.memories } : {}),
+      ...(args.escalate_entropy_threshold !== undefined
+        ? { escalate_entropy_threshold: Number(args.escalate_entropy_threshold) }
+        : {}),
+    };
+    return apiRequest(opts, "POST", "/v1/decide", payload);
   }
   throw new Error(`Unknown MCP tool: ${name}`);
 }

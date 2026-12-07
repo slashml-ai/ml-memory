@@ -118,7 +118,78 @@ const masked = await triage.redact({ text: "Contact alice@acme.io for billing" }
 const hits = await triage.search("Who handles billing?", { userId: "alice" });
 ```
 
----
+## Swarm Memory, Delegated Tokens & Runtime Guardrails
+
+Mint scoped coordinator/worker tokens, promote validated run findings into durable project memory, and guard TypeScript tools, MCP servers, or container shells with synchronous policy enforcement and per-agent redaction:
+
+```ts
+import { MemoryClient, guardTools } from "@slashml/memory";
+
+const coord = new MemoryClient({ apiKey: process.env.SLASHML_API_KEY, projectId: "proj_payments" });
+const { token: workerToken } = await coord.mintWorkerToken("worker-1", {
+  tier: "worker",
+  runId: "run_42",
+  projectId: "proj_payments",
+  redactPolicy: "soc2_coding",
+});
+
+const worker = new MemoryClient({ apiKey: workerToken, projectId: "proj_payments", runId: "run_42" });
+const tools = guardTools(
+  {
+    runSql: async ({ sql }: { sql: string }) => executeQuery(sql),
+  },
+  { client: worker, redactPolicy: "soc2_coding" },
+);
+
+// Promote validated run findings to durable project memory and revoke worker access
+await coord.promoteRun({ runId: "run_42", targetProjectId: "proj_payments", discardUnpromoted: true });
+await coord.revokeAgentTokens("worker-1");
+```
+
+CLI guardrails for MCP servers and agent containers:
+
+```bash
+# Mint / promote / revoke from CI or orchestrator scripts
+npx -y @slashml/memory mint-token --agent worker-1 --tier worker --run run_42 --project proj_payments --print-env
+npx -y @slashml/memory promote --run run_42 --project proj_payments --discard-unpromoted
+npx -y @slashml/memory revoke-token --agent worker-1
+
+# Wrap any stdio or HTTP MCP server with synchronous PreToolUse blocking + output redaction
+npx -y @slashml/memory wrap-mcp -- npx -y @modelcontextprotocol/server-postgres "$DATABASE_URL"
+npx -y @slashml/memory wrap-mcp --url https://mcp.example.com/mcp
+
+# Install PATH shims in agent containers for mutating CLIs (psql, git, kubectl, terraform, etc.)
+npx -y @slashml/memory install-shell-guards --bin-dir /usr/local/slashml-guards/bin
+```
+
+## Stateful Typed Decisions (`POST /v1/decide` & `POST /v1/systemone`)
+
+Evaluate typed `choice`, `noul`, and `score` questions over any text or JSON state, optionally grounded in top-`k` active memories retrieved from your workspace vault:
+
+```ts
+import { MemoryClient } from "@slashml/memory";
+
+const client = new MemoryClient({ apiKey: process.env.SLASHML_API_KEY });
+
+const res = await client.decide({
+  state: { service: "payments-api", action: "deploy_prod", day: "Friday" },
+  questions: [
+    {
+      id: "action",
+      kind: "choice",
+      prompt: "How should this deployment be handled?",
+      options: ["approve", "block", "escalate"],
+    },
+    {
+      id: "violates_rule",
+      kind: "noul",
+      prompt: "Does this violate an active workspace rule?",
+    },
+  ],
+  memoryScope: { projectId: "payments-api", topK: 5 },
+});
+console.log(res.decisions, res.active_memory_ids);
+```
 
 ## License
 

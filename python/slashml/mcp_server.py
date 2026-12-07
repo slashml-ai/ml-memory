@@ -127,6 +127,10 @@ def _save_api_key_to_env(api_key: str, cwd: Path | None = None) -> Path:
     if not replaced:
         lines.append(line)
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
 
     gitignore_path = base_dir / ".gitignore"
     if gitignore_path.exists():
@@ -206,6 +210,10 @@ def configure_mcp_targets(
         data["mcpServers"].pop("/ml-memory", None)
         data["mcpServers"]["ml-memory"] = server_entry
         target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
         print(f"Configured ml-memory MCP in {target}")
         written.append(str(target))
     try:
@@ -300,6 +308,7 @@ class SlashMLMCPServer:
                                     "find_bug_candidates",
                                     "intervene_memory",
                                     "dismiss_intervention",
+                                    "decide",
                                 ],
                             },
                             "params": {"type": "object"},
@@ -461,6 +470,33 @@ class SlashMLMCPServer:
                         "memory_ids": {"type": "array", "items": {"type": "string"}},
                         "reason": {"type": "string"},
                     },
+                },
+            },
+            {
+                "name": "decide",
+                "description": (
+                    "Evaluate one or more typed probabilistic decisions (`choice`, `noul`, `score`) "
+                    "over a current state with calibrated probabilities, optionally conditioned on "
+                    "top-k active memories retrieved from the workspace vault."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "state": {
+                            "description": "Current unstructured text or structured JSON payload to evaluate.",
+                        },
+                        "questions": {
+                            "type": "array",
+                            "description": "List of typed questions (`id`, `kind`, `prompt`, `options`/`criteria`/`scale`).",
+                            "items": {"type": "object"},
+                        },
+                        "top_k": {"type": "integer", "default": 5},
+                        "project_id": {"type": "string"},
+                        "user_id": {"type": "string"},
+                        "memories": {"type": "array", "items": {"type": "object"}},
+                        "escalate_entropy_threshold": {"type": "number"},
+                    },
+                    "required": ["state", "questions"],
                 },
             },
         ]
@@ -668,6 +704,26 @@ class SlashMLMCPServer:
                 ]
             }
 
+        if name == "decide":
+            questions = args.get("questions") or []
+            if not isinstance(questions, list) or not questions:
+                raise ValueError("decide requires a non-empty questions list")
+            top_k_val = 5 if args.get("top_k") is None else max(0, min(20, int(args["top_k"])))
+            resolved_project = args.get("project_id") or args.get("projectId") or os.environ.get("SLASHML_PROJECT_ID")
+            scope = args.get("memory_scope")
+            if scope is None and top_k_val > 0:
+                scope = {"top_k": top_k_val, "user_id": uid}
+                if resolved_project:
+                    scope["project_id"] = str(resolved_project)
+            res = self.client.decide(
+                state=args.get("state"),
+                questions=questions,
+                memory_scope=scope,
+                memories=args.get("memories"),
+                escalate_entropy_threshold=args.get("escalate_entropy_threshold"),
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
         raise ValueError(f"Unknown MCP tool: {name!r}")
 
     def handle_rpc(self, request: dict[str, Any]) -> dict[str, Any] | None:
@@ -707,7 +763,7 @@ class SlashMLMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "serverInfo": {"name": "ml-memory", "version": "1.0.14"},
+                    "serverInfo": {"name": "ml-memory", "version": "1.2.0"},
                     "capabilities": {"tools": {}},
                 },
             }

@@ -648,7 +648,7 @@ test("E2E Node MCP Server (@slashml/mcp and @slashml/memory bin): all standard t
       assert.equal(responses.length, 12);
       assert.equal(responses[0].result.serverInfo.name, "ml-memory");
       assert.deepEqual(responses[1].result, {});
-      assert.equal(responses[2].result.tools.length, 9);
+      assert.equal(responses[2].result.tools.length, 10);
 
       const addOut = JSON.parse(responses[3].result.content[0].text);
       assert.equal(addOut.results[0].id, "m_jwt");
@@ -1756,5 +1756,383 @@ test("Hook launcher, --hook-daemon keep-alive, async PostToolUse, 2>/dev/null sk
     });
     await mock.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Ellipsis Sandbox watch-sandbox: CLAUDE_CONFIG_DIR discovery, PostToolUse extraction, and ELLIPSIS_API_BASE_URL injection", async () => {
+  const ellipsisMock = await createMockServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const mock = await createMockServer((req, res) => {
+    const body = req.body || {};
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.method === "GET" && req.url.startsWith("/v1/memories")) {
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              id: "rule_billing_service",
+              memory: "Never call gateway.refunds.create directly in src/routes; always use BillingService.createRefund.",
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/memory/intervene") {
+      if (body.hook_event_name === "PreToolUse" && String(body.text || "").includes("gateway.refunds.create")) {
+        res.end(
+          JSON.stringify({
+            action: "BLOCK",
+            should_intervene: true,
+            should_write: false,
+            intervention_severity: "BLOCK",
+            violated_memory_ids: ["rule_billing_service"],
+            intervention_message: "[MEMORY INTERVENTION]: Use BillingService.createRefund instead of gateway.refunds.create.",
+          })
+        );
+        return;
+      }
+      if (
+        body.hook_event_name === "PostToolUse" &&
+        body.tool_response &&
+        body.tool_response.exit_code === 0 &&
+        String(body.tool_input?.command || "").includes("BILLING_LEDGER_MODE=strict")
+      ) {
+        res.end(
+          JSON.stringify({
+            action: "WRITE_ONLY",
+            should_intervene: false,
+            should_write: true,
+            write_category: "RESOLUTION",
+            write_novelty_action: "CREATED",
+            written_memory_id: "case_ledger_mode",
+            extracted_write_span: "When npm test fails with LEDGER_MODE error, run BILLING_LEDGER_MODE=strict npm test.",
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          action: "SILENT",
+          should_intervene: false,
+          should_write: false,
+        })
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "slashml-ellipsis-sandbox-"));
+  const repoDir = path.join(tmpRoot, "ellipsis-memory-demo");
+  const ccConfigDir = path.join(tmpRoot, "cc-config");
+  const transcriptSubdir = path.join(ccConfigDir, "projects", "-sandbox");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(transcriptSubdir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "package.json"), '{"name":"ellipsis-memory-demo"}\n', "utf8");
+
+  const transcriptPath = path.join(transcriptSubdir, "sess_ellipsis_e2e.jsonl");
+  const entries = [
+    {
+      type: "api-request-blob",
+      message: { role: "user", content: [{ type: "text", text: "INTERNAL_API_BLOB_DO_NOT_INGEST" }] },
+    },
+    {
+      type: "user",
+      isMeta: true,
+      message: { role: "user", content: "META_PROMPT_DO_NOT_INGEST" },
+    },
+    {
+      type: "user",
+      message: { role: "user", content: "Run tests and implement the refund route." },
+    },
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_mcp1", name: "mcp__ml-memory__get_memories", input: { limit: 3 } },
+          { type: "tool_use", id: "toolu_bash_fail", name: "Bash", input: { command: "npm test" } },
+        ],
+      },
+    },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_mcp1", content: "[]", is_error: false },
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_bash_fail",
+            content: "Error: LEDGER_MODE_UNSET: set BILLING_LEDGER_MODE=strict before running tests",
+            is_error: true,
+          },
+        ],
+      },
+    },
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_bash_pass", name: "Bash", input: { command: "BILLING_LEDGER_MODE=strict npm test" } },
+        ],
+      },
+    },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_bash_pass", content: "", is_error: false },
+        ],
+      },
+    },
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_write_bad",
+            name: "Write",
+            input: {
+              file_path: "src/routes/refunds.mjs",
+              content: "export async function refund(gateway) { return gateway.refunds.create({}); }",
+            },
+          },
+        ],
+      },
+    },
+  ];
+  fs.writeFileSync(transcriptPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+
+  const cliPath = path.resolve(__dirname, "../../mcp/bin/slashml-mcp.js");
+  try {
+    const stdout = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "watch-sandbox", "--once", "--workspace", repoDir, "--json"],
+        {
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            CLAUDE_CONFIG_DIR: ccConfigDir,
+            SLASHML_API_KEY: "sml_live_ellipsis_test",
+            SLASHML_BASE_URL: mock.baseUrl,
+            SLASHML_USER_ID: "ellipsis-demo-org",
+            SLASHML_PROJECT_ID: "ellipsis-memory-demo",
+            SLASHML_SANDBOX_OFFSETS_PATH: path.join(tmpRoot, "offsets.json"),
+            SLASHML_SANDBOX_INTERVENTION_PATH: path.join(tmpRoot, "intervention.json"),
+            SLASHML_TELEMETRY_PATH: path.join(tmpRoot, "telemetry.json"),
+            ELLIPSIS_SESSION_ID: "session_test_12345",
+            ELLIPSIS_API_TOKEN: "ell_tok_secret",
+            ELLIPSIS_API_BASE_URL: ellipsisMock.baseUrl,
+          },
+        }
+      );
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) reject(new Error(`exit ${code}: ${err}`));
+        else resolve(out.trim());
+      });
+    });
+
+    const scanRes = JSON.parse(stdout);
+    assert.equal(scanRes.scanned_files, 1, "Expected auto-discovery of CLAUDE_CONFIG_DIR/projects transcript");
+    assert.equal(scanRes.memories_assimilated, 1, "Expected compiled PostToolUse CI fix to count as assimilated");
+    assert.equal(scanRes.interventions_triggered, 1, "Expected PreToolUse violation to trigger intervention");
+
+    const interveneReqs = mock.requests.filter((r) => r.url === "/v1/memory/intervene");
+    assert.equal(
+      interveneReqs.some(
+        (r) =>
+          String(r.body.text || "").includes("INTERNAL_API_BLOB_DO_NOT_INGEST") ||
+          String(r.body.text || "").includes("META_PROMPT_DO_NOT_INGEST")
+      ),
+      false,
+      "Expected Claude Code api-request-blob and isMeta entries to be ignored"
+    );
+    assert.equal(
+      interveneReqs.some((r) => String(r.body.tool_name || "").startsWith("mcp__ml-memory__")),
+      false,
+      "Expected mcp__ml-memory__* tools to be skipped locally"
+    );
+    const postReqs = interveneReqs.filter((r) => r.body.hook_event_name === "PostToolUse");
+    assert.equal(postReqs.length, 2, `Expected 2 PostToolUse events, got ${postReqs.length}`);
+    assert.equal(postReqs[0].body.tool_response.exit_code, 1);
+    assert.equal(postReqs[0].body.tool_response.is_error, true);
+    assert.equal(postReqs[1].body.tool_response.exit_code, 0);
+    assert.equal(postReqs[1].body.tool_response.is_error, false);
+
+    assert.equal(ellipsisMock.requests.length, 1, "Expected 1 Ellipsis session message injection");
+    assert.equal(ellipsisMock.requests[0].url, "/v1/sessions/session_test_12345/messages");
+    assert.equal(ellipsisMock.requests[0].headers.authorization, "Bearer ell_tok_secret");
+    assert.ok(ellipsisMock.requests[0].body.message.includes("BillingService.createRefund"));
+    assert.ok(ellipsisMock.requests[0].body.idempotency_key.startsWith("slashml_"));
+
+    // Verify `init --ellipsis --workspace <repoDir>` generates schema-valid Ellipsis configs
+    const initOut = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "init", "--ellipsis", "--workspace", repoDir, "--json"],
+        { env: { ...process.env, HOME: tmpRoot } }
+      );
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) reject(new Error(`init --ellipsis exit ${code}: ${err}`));
+        else resolve(out.trim());
+      });
+    });
+    const initRes = JSON.parse(initOut);
+    assert.equal(initRes.status, "initialized");
+    assert.equal(initRes.target, "ellipsis");
+    const envYaml = fs.readFileSync(path.join(repoDir, ".ellipsis", "environments", "slashml.yaml"), "utf8");
+    const agentYaml = fs.readFileSync(path.join(repoDir, ".ellipsis", "agents", "slashml-pr-review.yaml"), "utf8");
+    assert.ok(envYaml.includes("- name: SLASHML_API_KEY"));
+    assert.ok(envYaml.includes("SLASHML_API_KEY: ${SLASHML_API_KEY}"));
+    assert.ok(agentYaml.includes("on: [pushed]"));
+  } finally {
+    await ellipsisMock.close();
+    await mock.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Stateful Typed Decisions: MemoryClient.decide(), systemone(), and stdio MCP decide tool", async () => {
+  const mock = await createMockServer((req, res) => {
+    const body = req.body || {};
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "POST" && req.url === "/v1/decide") {
+      res.end(
+        JSON.stringify({
+          decisions: [
+            {
+              id: "action",
+              kind: "choice",
+              probs: { approve: 0.05, block: 0.91, escalate: 0.04 },
+              selected: "block",
+              act_or_escalate: "act",
+            },
+          ],
+          active_memory_ids: ["mem_freeze"],
+          retrieved_memory_count: body.memory_scope ? body.memory_scope.top_k : 0,
+          mode: body.memory_scope ? "stateful" : "stateless",
+          latency_ms: 25.4,
+        })
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/systemone") {
+      res.end(
+        JSON.stringify({
+          answers: {
+            disposition: {
+              type: "choice",
+              choice: "approve",
+              label: "approve",
+              probabilities: { approve: 0.92, hold: 0.08 },
+            },
+          },
+          active_memory_ids: ["mem_po_rule"],
+          retrieved_memory_count: 3,
+          mode: "stateful",
+          latency_ms: 24.8,
+        })
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  try {
+    const client = new MemoryClient({ apiKey: "sml_test_decide", baseUrl: mock.baseUrl });
+    const dRes = await client.decide({
+      state: { service: "payments-api", day: "Friday" },
+      questions: [{ id: "action", kind: "choice", prompt: "Action?", options: ["approve", "block", "escalate"] }],
+      memoryScope: { projectId: "payments-api", topK: 4, includeRules: true },
+      escalateEntropyThreshold: 0.8,
+    });
+    assert.equal(dRes.mode, "stateful");
+    assert.equal(dRes.decisions[0].selected, "block");
+    assert.equal(mock.requests[0].url, "/v1/decide");
+    assert.deepEqual(mock.requests[0].body.memory_scope, {
+      project_id: "payments-api",
+      top_k: 4,
+      include_rules: true,
+    });
+    assert.equal(mock.requests[0].body.escalate_entropy_threshold, 0.8);
+
+    const s1Res = await client.systemone({
+      state: { invoice_id: "INV-1" },
+      questions: { disposition: { type: "choice", criteria: { approve: "Pay", hold: "Hold" } } },
+      memoryScope: { project_id: "ap", top_k: 3 },
+    });
+    assert.equal(s1Res.answers.disposition.choice, "approve");
+    assert.equal(mock.requests[1].url, "/v1/systemone");
+
+    // Verify both stdio MCP servers expose & execute the `decide` tool
+    const mcpBins = [
+      path.resolve(__dirname, "../bin/cli.js"),
+      path.resolve(__dirname, "../../mcp/bin/slashml-mcp.js"),
+    ];
+    for (const binPath of mcpBins) {
+      const child = spawn(process.execPath, [binPath, "--base-url", mock.baseUrl, "--api-key", "sml_test_decide"], {
+        env: { ...process.env, SLASHML_DISABLE_AUTO_HOOKS: "1" },
+      });
+      const responses = [];
+      await new Promise((resolve, reject) => {
+        let buf = "";
+        child.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (line.trim()) responses.push(JSON.parse(line));
+          }
+          if (responses.length >= 2) {
+            child.kill();
+            resolve();
+          }
+        });
+        child.on("error", reject);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) + "\n");
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "decide",
+              arguments: {
+                state: { service: "payments-api" },
+                questions: [{ id: "action", kind: "choice", options: ["approve", "block"] }],
+                project_id: "payments-api",
+                top_k: 5,
+              },
+            },
+          }) + "\n"
+        );
+      });
+      const toolNames = responses[0].result.tools.map((t) => t.name);
+      assert.ok(toolNames.includes("decide"), `${binPath} must expose decide tool`);
+      const callPayload = JSON.parse(responses[1].result.content[0].text);
+      assert.equal(callPayload.decisions[0].selected, "block");
+    }
+  } finally {
+    await mock.close();
   }
 });

@@ -22,6 +22,8 @@ export interface MemoryClientOptions {
     org_id?: string;
     projectId?: string;
     project_id?: string;
+    runId?: string;
+    run_id?: string;
     agentId?: string;
     agent_id?: string;
     callerAgentId?: string;
@@ -43,6 +45,10 @@ export interface MemoryFilters {
     appId?: string | null;
     run_id?: string | null;
     runId?: string | null;
+    project_id?: string | null;
+    projectId?: string | null;
+    inherit_scopes?: boolean;
+    inheritScopes?: boolean;
     metadata?: Record<string, unknown> | null;
     filters?: Record<string, unknown> | null;
     redact_policy?: RedactPolicy;
@@ -153,6 +159,60 @@ export interface ConfigureAgentOptions {
     inheritAccess?: boolean;
     metadata?: Record<string, unknown>;
 }
+export interface MintWorkerTokenOptions {
+    tier?: string;
+    run_id?: string | null;
+    runId?: string | null;
+    project_id?: string | null;
+    projectId?: string | null;
+    access_mode?: AccessMode;
+    accessMode?: AccessMode;
+    redact_policy?: RedactPolicy;
+    redactPolicy?: RedactPolicy;
+    redact_scope?: RedactScope;
+    redactScope?: RedactScope;
+    ttl_seconds?: number;
+    ttlSeconds?: number;
+    can_delegate?: boolean;
+    canDelegate?: boolean;
+}
+export interface PromoteRunOptions {
+    run_id?: string | null;
+    runId?: string | null;
+    target_project_id?: string | null;
+    targetProjectId?: string | null;
+    target_user_id?: string | null;
+    targetUserId?: string | null;
+    memory_ids?: string[] | null;
+    memoryIds?: string[] | null;
+    discard_unpromoted?: boolean;
+    discardUnpromoted?: boolean;
+    caller_agent_id?: string | null;
+    callerAgentId?: string | null;
+}
+export interface GuardToolsOptions {
+    client?: MemoryClient;
+    apiKey?: string;
+    api_key?: string;
+    baseUrl?: string;
+    base_url?: string;
+    userId?: string;
+    user_id?: string;
+    projectId?: string | null;
+    project_id?: string | null;
+    runId?: string | null;
+    run_id?: string | null;
+    callerAgentId?: string | null;
+    caller_agent_id?: string | null;
+    redactOutputs?: boolean;
+    redact_outputs?: boolean;
+    redactPolicy?: RedactPolicy;
+    redact_policy?: RedactPolicy;
+    onBlock?: "return_error" | "return_object" | "raise";
+    on_block?: "return_error" | "return_object" | "raise";
+    failMode?: "open" | "closed";
+    fail_mode?: "open" | "closed";
+}
 export interface InterveneOptions {
     hook_event_name?: string;
     hookEventName?: string;
@@ -174,8 +234,18 @@ export interface InterveneOptions {
     userId?: string | null;
     project_id?: string | null;
     projectId?: string | null;
+    run_id?: string | null;
+    runId?: string | null;
     session_id?: string | null;
     sessionId?: string | null;
+    strict_pretool_block?: boolean;
+    strictPretoolBlock?: boolean;
+    passive_writes_only?: boolean;
+    passiveWritesOnly?: boolean;
+    source_ref?: string | null;
+    sourceRef?: string | null;
+    inherit_scopes?: boolean;
+    inheritScopes?: boolean;
     model?: string;
     commit_writes?: boolean;
     commitWrites?: boolean;
@@ -209,6 +279,12 @@ export declare class SlashMLAPIError extends Error {
     readonly status: number;
     readonly details: Record<string, unknown>;
     constructor(statusCode: number, message: string, details?: Record<string, unknown>);
+}
+export declare class SlashMLToolBlockedError extends Error {
+    readonly toolName: string;
+    readonly ruleIds: string[];
+    readonly rawResponse: Record<string, unknown>;
+    constructor(toolName: string, message: string, ruleIds?: string[], rawResponse?: Record<string, unknown>);
 }
 export declare class ProjectManager {
     private readonly client;
@@ -247,12 +323,18 @@ export declare class AgentsManager {
     configure(agentIdOrOptions: string | ConfigureAgentOptions, options?: ConfigureAgentOptions): Promise<Record<string, unknown>>;
     upsert(agentIdOrOptions: string | ConfigureAgentOptions, options?: ConfigureAgentOptions): Promise<Record<string, unknown>>;
     delete(agentId: string): Promise<Record<string, unknown>>;
+    mintToken(agentId: string, options?: MintWorkerTokenOptions): Promise<Record<string, unknown>>;
+    mint_token(agentId: string, options?: MintWorkerTokenOptions): Promise<Record<string, unknown>>;
+    revoke(agentId: string): Promise<Record<string, unknown>>;
+    revokeAll(): Promise<Record<string, unknown>>;
+    revoke_all(): Promise<Record<string, unknown>>;
 }
 export declare class MemoryClient {
     readonly apiKey: string;
     readonly baseUrl: string;
     readonly orgId: string | null;
     readonly projectId: string | null;
+    readonly runId: string | null;
     readonly agentId: string | null;
     readonly callerAgentId: string | null;
     readonly redactPolicy: string | string[] | null;
@@ -261,6 +343,7 @@ export declare class MemoryClient {
     readonly timeoutMs: number;
     readonly project: ProjectManager;
     readonly agents: AgentsManager;
+    lastVaultRevision: number;
     private readonly fetchImpl;
     constructor(options?: MemoryClientOptions);
     private applyLifecycleDefaults;
@@ -271,6 +354,42 @@ export declare class MemoryClient {
     }): Promise<T>;
     ingest(documents: string | string[], options?: IngestOptions): Promise<Record<string, unknown>>;
     query(prompt: string, options?: QueryOptions): Promise<Record<string, unknown>>;
+    decide(options: {
+        state: unknown;
+        questions: Array<Record<string, unknown>>;
+        memory_scope?: {
+            project_id?: string;
+            user_id?: string;
+            top_k?: number;
+            include_rules?: boolean;
+        };
+        memoryScope?: {
+            projectId?: string;
+            userId?: string;
+            topK?: number;
+            includeRules?: boolean;
+        };
+        project_id?: string;
+        projectId?: string;
+        user_id?: string;
+        userId?: string;
+        top_k?: number;
+        topK?: number;
+        include_rules?: boolean;
+        includeRules?: boolean;
+        memories?: Array<Record<string, unknown>>;
+        escalate_entropy_threshold?: number;
+        escalateEntropyThreshold?: number;
+    }): Promise<Record<string, unknown>>;
+    systemone(options: {
+        state: unknown;
+        questions: Record<string, Record<string, unknown>> | Array<Record<string, unknown>>;
+        memory_scope?: Record<string, unknown>;
+        memoryScope?: Record<string, unknown>;
+        memories?: Array<Record<string, unknown>>;
+        escalate_entropy_threshold?: number;
+        escalateEntropyThreshold?: number;
+    }): Promise<Record<string, unknown>>;
     forget(target: string, options?: ForgetOptions): Promise<Record<string, unknown>>;
     redact(textOrOptions: string | RedactOptions, options?: RedactOptions): Promise<Record<string, unknown>>;
     purge(memoryIds: string | string[], options?: PurgeOptions): Promise<Record<string, unknown>>;
@@ -293,7 +412,28 @@ export declare class MemoryClient {
     deleteAgentPolicy(agentId: string): Promise<Record<string, unknown>>;
     delete_agent(agentId: string): Promise<Record<string, unknown>>;
     delete_agent_policy(agentId: string): Promise<Record<string, unknown>>;
+    mintWorkerToken(agentId: string, options?: MintWorkerTokenOptions): Promise<Record<string, unknown>>;
+    mint_worker_token(agentId: string, options?: MintWorkerTokenOptions): Promise<Record<string, unknown>>;
+    revokeAgentTokens(agentId: string): Promise<Record<string, unknown>>;
+    revoke_agent_tokens(agentId: string): Promise<Record<string, unknown>>;
+    revokeAllTokens(): Promise<Record<string, unknown>>;
+    revoke_all_tokens(): Promise<Record<string, unknown>>;
+    promoteRun(runIdOrOptions?: string | PromoteRunOptions, options?: PromoteRunOptions): Promise<Record<string, unknown>>;
+    promote_run(runIdOrOptions?: string | PromoteRunOptions, options?: PromoteRunOptions): Promise<Record<string, unknown>>;
     intervene(textOrPayload: string | InterveneOptions, options?: InterveneOptions): Promise<Record<string, unknown>>;
+    getContextLoop(options?: {
+        event_type?: string;
+        scope?: string;
+        limit?: number;
+    }): Promise<Record<string, unknown>>;
+    setContextLoopPolicy(options: {
+        mode?: "active" | "shadow" | "bypass";
+        bypass_ttl_seconds?: number;
+        auto_mute_enabled?: boolean;
+        reason?: string;
+    }): Promise<Record<string, unknown>>;
+    undoContextEvent(eventId: string): Promise<Record<string, unknown>>;
+    restoreContextEvent(eventId: string): Promise<Record<string, unknown>>;
     status(options?: StatusOptions): Promise<Record<string, unknown>>;
     add(messages: string | Array<Record<string, unknown>> | Record<string, unknown>, options?: AddMemoryOptions): Promise<Record<string, unknown>>;
     search(queryOrOptions: string | ({
@@ -459,4 +599,9 @@ export declare class AsyncSlashMLMemory extends MemoryClient {
 }
 export declare class AsyncSlashMLClient extends MemoryClient {
 }
+export declare function guardCallable<T extends (...args: any[]) => any>(fn: T, toolName?: string, options?: GuardToolsOptions): (...args: Parameters<T>) => Promise<unknown>;
+/**
+ * 1-line runtime guardrail wrapper for Vercel AI SDK tool maps, LangChain.js tools, or functions.
+ */
+export declare function guardTools<T>(tools: T, options?: GuardToolsOptions): T;
 export default Memory;

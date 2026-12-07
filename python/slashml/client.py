@@ -117,6 +117,7 @@ class MemoryClient:
         base_url: str | None = None,
         org_id: str | None = None,
         project_id: str | None = None,
+        run_id: str | None = None,
         agent_id: str | None = None,
         caller_agent_id: str | None = None,
         redact_policy: str | list[str] | None = None,
@@ -144,6 +145,11 @@ class MemoryClient:
             if explicit_agent_id is not None
             else os.environ.get("SLASHML_AGENT_ID")
         )
+        resolved_run_id = (
+            run_id
+            if run_id is not None
+            else os.environ.get("SLASHML_RUN_ID")
+        )
         resolved_redact_policy = (
             redact_policy
             if redact_policy is not None
@@ -159,12 +165,14 @@ class MemoryClient:
         self.host = self.base_url
         self.org_id = org_id or os.environ.get("SLASHML_ORG_ID")
         self.project_id = project_id or os.environ.get("SLASHML_PROJECT_ID")
+        self.run_id = str(resolved_run_id).strip() if resolved_run_id and str(resolved_run_id).strip() else None
         self.agent_id = str(resolved_agent_id).strip() if resolved_agent_id and str(resolved_agent_id).strip() else None
         self.caller_agent_id = self.agent_id
         self.redact_policy = _normalize_redact_policy(resolved_redact_policy)
         self.redact_scope = str(resolved_redact_scope).strip() if resolved_redact_scope and str(resolved_redact_scope).strip() else None
         self.model = model
         self.timeout_s = float(timeout_s)
+        self.last_vault_revision: int = 0
         self._transport = transport
         self._parsed_base = urllib.parse.urlparse(self.base_url)
         self._tls_local = threading.local()
@@ -223,6 +231,8 @@ class MemoryClient:
             headers["X-SlashML-Org-Id"] = self.org_id
         if self.project_id:
             headers["X-SlashML-Project-Id"] = self.project_id
+        if self.run_id:
+            headers["X-SlashML-Run-Id"] = self.run_id
         if self.agent_id:
             headers["X-SlashML-Agent-Id"] = self.agent_id
         if extra_headers:
@@ -268,7 +278,9 @@ class MemoryClient:
         clean_path = path if path.startswith("/") else f"/{path}"
         if query_params:
             filtered = {
-                k: json.dumps(v) if isinstance(v, (list, dict)) else str(v)
+                k: ("true" if v else "false")
+                if isinstance(v, bool)
+                else (json.dumps(v) if isinstance(v, (list, dict)) else str(v))
                 for k, v in query_params.items()
                 if v is not None and v != ""
             }
@@ -308,6 +320,14 @@ class MemoryClient:
                     headers=req_headers,
                 )
                 resp = conn.getresponse()
+                rev_hdr = resp.getheader("X-SlashML-Vault-Revision")
+                if rev_hdr:
+                    try:
+                        parsed_rev = int(rev_hdr)
+                        if parsed_rev > self.last_vault_revision:
+                            self.last_vault_revision = parsed_rev
+                    except ValueError:
+                        pass
                 raw = resp.read().decode("utf-8", errors="replace")
                 if 200 <= resp.status < 300:
                     return json.loads(raw) if raw.strip() else {}
@@ -422,6 +442,64 @@ class MemoryClient:
         )
         res = self._request("POST", "/v1/memory/query", payload, extra_headers=extra_hdrs)
         return res if isinstance(res, dict) else {"results": res}
+
+    def decide(
+        self,
+        state: Any,
+        questions: list[dict[str, Any]],
+        *,
+        memory_scope: dict[str, Any] | None = None,
+        memories: list[dict[str, Any]] | None = None,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        top_k: int | None = None,
+        include_rules: bool | None = None,
+        escalate_entropy_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate typed probabilistic decisions (`choice`, `noul`, `score`) via `POST /v1/decide`."""
+        payload: dict[str, Any] = {"state": state, "questions": list(questions)}
+        if memory_scope is not None:
+            payload["memory_scope"] = dict(memory_scope)
+        elif (
+            project_id is not None
+            or user_id is not None
+            or top_k is not None
+            or include_rules is not None
+        ):
+            scope: dict[str, Any] = {"top_k": int(top_k) if top_k is not None else 5}
+            if project_id is not None:
+                scope["project_id"] = project_id
+            if user_id is not None:
+                scope["user_id"] = user_id
+            if include_rules is not None:
+                scope["include_rules"] = bool(include_rules)
+            payload["memory_scope"] = scope
+        if memories is not None:
+            payload["memories"] = list(memories)
+        if escalate_entropy_threshold is not None:
+            payload["escalate_entropy_threshold"] = float(escalate_entropy_threshold)
+        res = self._request("POST", "/v1/decide", payload)
+        return res if isinstance(res, dict) else {"decisions": res}
+
+    def systemone(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]] | list[dict[str, Any]],
+        *,
+        memory_scope: dict[str, Any] | None = None,
+        memories: list[dict[str, Any]] | None = None,
+        escalate_entropy_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        """1:1 drop-in System One decision evaluation via `POST /v1/systemone`."""
+        payload: dict[str, Any] = {"state": state, "questions": questions}
+        if memory_scope is not None:
+            payload["memory_scope"] = dict(memory_scope)
+        if memories is not None:
+            payload["memories"] = list(memories)
+        if escalate_entropy_threshold is not None:
+            payload["escalate_entropy_threshold"] = float(escalate_entropy_threshold)
+        res = self._request("POST", "/v1/systemone", payload)
+        return res if isinstance(res, dict) else {"answers": res}
 
     def forget(
         self,
@@ -601,9 +679,14 @@ class MemoryClient:
         tool_response: dict[str, Any] | None = None,
         user_id: str | None = None,
         project_id: str | None = None,
+        run_id: str | None = None,
         session_id: str | None = None,
         model: str | None = None,
         commit_writes: bool = True,
+        passive_writes_only: bool = False,
+        source_ref: str | None = None,
+        strict_pretool_block: bool = False,
+        inherit_scopes: bool | None = None,
         top_k: int = 5,
         redact_policy: str | list[str] | None = None,
         redact_scope: str | None = None,
@@ -632,6 +715,16 @@ class MemoryClient:
                 or raw_dict.get("projectId")
                 or project_id
             )
+            run_id = (
+                raw_dict.get("run_id")
+                or raw_dict.get("runId")
+                or run_id
+            )
+            strict_pretool_block = bool(
+                raw_dict.get("strict_pretool_block", strict_pretool_block)
+            )
+            if "inherit_scopes" in raw_dict and inherit_scopes is None:
+                inherit_scopes = bool(raw_dict["inherit_scopes"])
             session_id = (
                 raw_dict.get("session_id")
                 or raw_dict.get("sessionId")
@@ -640,6 +733,8 @@ class MemoryClient:
             )
             model = raw_dict.get("model", model)
             commit_writes = bool(raw_dict.get("commit_writes", commit_writes))
+            passive_writes_only = bool(raw_dict.get("passive_writes_only", passive_writes_only))
+            source_ref = raw_dict.get("source_ref", source_ref)
             top_k = int(raw_dict.get("top_k", top_k))
             redact_policy = raw_dict.get("redact_policy", redact_policy)
             redact_scope = raw_dict.get("redact_scope", redact_scope)
@@ -659,6 +754,7 @@ class MemoryClient:
 
         resolved_model = model or self.model
         resolved_project_id = project_id or self.project_id
+        resolved_run_id = run_id if run_id is not None else self.run_id
         payload: dict[str, Any] = {
             "hook_event_name": hook_event_name,
             "prompt": resolved_prompt,
@@ -690,6 +786,16 @@ class MemoryClient:
             payload["dismiss_memory_ids"] = [str(x) for x in dismiss_memory_ids if x]
         if resolved_project_id:
             payload["project_id"] = str(resolved_project_id)
+        if resolved_run_id:
+            payload["run_id"] = str(resolved_run_id)
+        if strict_pretool_block:
+            payload["strict_pretool_block"] = True
+        if passive_writes_only:
+            payload["passive_writes_only"] = True
+        if source_ref:
+            payload["source_ref"] = str(source_ref)
+        if inherit_scopes is not None:
+            payload["inherit_scopes"] = bool(inherit_scopes)
         if session_id:
             payload["session_id"] = str(session_id)
         extra_hdrs = self._apply_lifecycle_defaults(
@@ -699,6 +805,53 @@ class MemoryClient:
             caller_agent_id=caller_agent_id,
         )
         res = self._request("POST", "/v1/memory/intervene", payload, extra_headers=extra_hdrs)
+        return res if isinstance(res, dict) else {"raw": res}
+
+    def get_context_loop(
+        self,
+        *,
+        event_type: str | None = None,
+        scope: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Fetch live production Context Loop mode, fleet KPIs, event stream, and rules health."""
+        params: dict[str, Any] = {"limit": max(1, min(200, int(limit)))}
+        if event_type:
+            params["event_type"] = str(event_type)
+        if scope:
+            params["scope"] = str(scope)
+        res = self._request("GET", "/v1/memory/context-loop", query_params=params)
+        return res if isinstance(res, dict) else {"raw": res}
+
+    def set_context_loop_policy(
+        self,
+        *,
+        mode: str | None = None,
+        bypass_ttl_seconds: int | None = None,
+        auto_mute_enabled: bool | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Update workspace Context Loop mode ('active', 'shadow', or 'bypass' with optional TTL)."""
+        payload: dict[str, Any] = {}
+        if mode is not None:
+            payload["mode"] = str(mode)
+        if bypass_ttl_seconds is not None:
+            payload["bypass_ttl_seconds"] = int(bypass_ttl_seconds)
+        if auto_mute_enabled is not None:
+            payload["auto_mute_enabled"] = bool(auto_mute_enabled)
+        if reason is not None:
+            payload["reason"] = str(reason)
+        res = self._request("PUT", "/v1/memory/context-loop/policy", payload)
+        return res if isinstance(res, dict) else {"raw": res}
+
+    def undo_context_event(self, event_id: str) -> dict[str, Any]:
+        """1-click Undo for an autonomous Context Loop event."""
+        res = self._request("POST", f"/v1/memory/context-events/{event_id}/undo", {})
+        return res if isinstance(res, dict) else {"raw": res}
+
+    def restore_context_event(self, event_id: str) -> dict[str, Any]:
+        """1-click Restore for a previously reverted Context Loop event."""
+        res = self._request("POST", f"/v1/memory/context-events/{event_id}/restore", {})
         return res if isinstance(res, dict) else {"raw": res}
 
     def status(
@@ -772,8 +925,9 @@ class MemoryClient:
             payload["agent_id"] = agent_id
         if app_id is not None:
             payload["app_id"] = app_id
-        if run_id is not None:
-            payload["run_id"] = run_id
+        eff_run_id = run_id if run_id is not None else self.run_id
+        if eff_run_id is not None:
+            payload["run_id"] = eff_run_id
         if self.org_id:
             payload.setdefault("org_id", self.org_id)
         if self.project_id:
@@ -810,6 +964,8 @@ class MemoryClient:
         agent_id: str | None = None,
         app_id: str | None = None,
         run_id: str | None = None,
+        project_id: str | None = None,
+        inherit_scopes: bool | None = None,
         limit: int = 5,
         top_k: int | None = None,
         filters: dict[str, Any] | None = None,
@@ -833,12 +989,16 @@ class MemoryClient:
             payload["agent_id"] = agent_id
         if app_id is not None:
             payload["app_id"] = app_id
-        if run_id is not None:
-            payload["run_id"] = run_id
+        eff_run_id = run_id if run_id is not None else self.run_id
+        if eff_run_id is not None:
+            payload["run_id"] = eff_run_id
         if self.org_id:
             payload.setdefault("org_id", self.org_id)
-        if self.project_id:
-            payload.setdefault("project_id", self.project_id)
+        eff_project_id = project_id if project_id is not None else self.project_id
+        if eff_project_id is not None:
+            payload["project_id"] = eff_project_id
+        if inherit_scopes is not None:
+            payload["inherit_scopes"] = bool(inherit_scopes)
         if filters is not None:
             payload["filters"] = filters
         if threshold is not None:
@@ -866,6 +1026,8 @@ class MemoryClient:
         agent_id: str | None = None,
         app_id: str | None = None,
         run_id: str | None = None,
+        project_id: str | None = None,
+        inherit_scopes: bool | None = None,
         limit: int = 5,
         top_k: int | None = None,
         filters: dict[str, Any] | None = None,
@@ -883,6 +1045,8 @@ class MemoryClient:
             agent_id=agent_id,
             app_id=app_id,
             run_id=run_id,
+            project_id=project_id,
+            inherit_scopes=inherit_scopes,
             limit=limit,
             top_k=top_k,
             filters=filters,
@@ -901,6 +1065,8 @@ class MemoryClient:
         agent_id: str | None = None,
         app_id: str | None = None,
         run_id: str | None = None,
+        project_id: str | None = None,
+        inherit_scopes: bool | None = None,
         limit: int = 100,
         page: int | None = None,
         page_size: int | None = None,
@@ -915,13 +1081,16 @@ class MemoryClient:
             if redact_policy is not None
             else self.redact_policy
         )
+        eff_run_id = run_id if run_id is not None else self.run_id
+        eff_project_id = project_id if project_id is not None else self.project_id
         params: dict[str, Any] = {
             "user_id": user_id,
             "agent_id": agent_id,
             "app_id": app_id,
-            "run_id": run_id,
+            "run_id": eff_run_id,
             "org_id": self.org_id,
-            "project_id": self.project_id,
+            "project_id": eff_project_id,
+            "inherit_scopes": inherit_scopes,
             "limit": limit,
             "page": page,
             "page_size": page_size,
@@ -1266,8 +1435,76 @@ class MemoryClient:
 
     delete_agent_policy = delete_agent
 
+    def mint_worker_token(
+        self,
+        agent_id: str,
+        *,
+        authority_tier: str | None = None,
+        tier: str | None = None,
+        run_id: str | None = None,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        access_mode: str | None = None,
+        redact_policy: str | list[str] | None = None,
+        redact_scope: str | None = None,
+        can_delegate: bool = False,
+        ttl_seconds: int = 3600,
+        ttl_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Mint a scoped delegated worker or coordinator token (`POST /v1/agents/{agent_id}/tokens`)."""
+        return self.agents.mint_token(
+            agent_id,
+            authority_tier=authority_tier or tier or "worker",
+            run_id=run_id,
+            project_id=project_id,
+            user_id=user_id,
+            access_mode=access_mode,
+            redact_policy=redact_policy,
+            redact_scope=redact_scope,
+            can_delegate=can_delegate,
+            ttl_seconds=ttl_sec if ttl_sec is not None else ttl_seconds,
+        )
+
+    def revoke_agent_tokens(self, agent_id: str) -> dict[str, Any]:
+        """Instantly revoke all delegated tokens for a single agent (`POST /v1/agents/{agent_id}/revoke`)."""
+        return self.agents.revoke(agent_id)
+
+    def revoke_all_tokens(self) -> dict[str, Any]:
+        """Revoke all delegated swarm tokens across the workspace (`POST /v1/agents/revoke-all`)."""
+        return self.agents.revoke_all()
+
+    def promote_run(
+        self,
+        run_id: str | None = None,
+        *,
+        target_project_id: str | None = None,
+        target_user_id: str | None = None,
+        memory_ids: list[str] | None = None,
+        discard_unpromoted: bool = False,
+    ) -> dict[str, Any]:
+        """Promote validated findings from a swarm `run_id` into durable `project_id`/`user_id` memory (`POST /v1/memory/promote`)."""
+        eff_run = str(run_id or self.run_id or "").strip()
+        if not eff_run:
+            raise ValueError("promote_run requires `run_id` (or `client.run_id`).")
+        payload: dict[str, Any] = {
+            "run_id": eff_run,
+            "discard_unpromoted": bool(discard_unpromoted),
+        }
+        eff_proj = target_project_id if target_project_id is not None else self.project_id
+        if eff_proj is not None:
+            payload["target_project_id"] = str(eff_proj)
+        if target_user_id is not None:
+            payload["target_user_id"] = str(target_user_id)
+        if memory_ids is not None:
+            payload["memory_ids"] = [str(m) for m in memory_ids if m]
+        res = self._request("POST", "/v1/memory/promote", payload)
+        return res if isinstance(res, dict) else {"status": "promoted"}
+
+    list_memories = get_all
+
     # CamelCase aliases for JS/TS cross-compatibility
     getAll = get_all
+    listMemories = get_all
     deleteAll = delete_all
     batchUpdate = batch_update
     batchDelete = batch_delete
@@ -1281,6 +1518,10 @@ class MemoryClient:
     upsertAgentPolicy = upsert_agent_policy
     deleteAgent = delete_agent
     deleteAgentPolicy = delete_agent_policy
+    mintWorkerToken = mint_worker_token
+    revokeAgentTokens = revoke_agent_tokens
+    revokeAllTokens = revoke_all_tokens
+    promoteRun = promote_run
 
 
 class _AgentsManager:
@@ -1340,6 +1581,69 @@ class _AgentsManager:
         )
         return res if isinstance(res, dict) else {"agent_id": agent_id, "deleted": True}
 
+    def mint_token(
+        self,
+        agent_id: str,
+        *,
+        authority_tier: str | None = None,
+        tier: str | None = None,
+        run_id: str | None = None,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        access_mode: str | None = None,
+        redact_policy: str | list[str] | None = None,
+        redact_scope: str | None = None,
+        can_delegate: bool = False,
+        ttl_seconds: int = 3600,
+        ttl_sec: int | None = None,
+    ) -> dict[str, Any]:
+        """Mint a scoped delegated worker or coordinator token (`POST /v1/agents/{agent_id}/tokens`)."""
+        clean_agent = str(agent_id).strip()
+        if not clean_agent:
+            raise ValueError("agent_id must be non-empty.")
+        eff_tier = str(authority_tier or tier or "worker").strip().lower()
+        eff_ttl = int(ttl_sec if ttl_sec is not None else ttl_seconds)
+        payload: dict[str, Any] = {
+            "authority_tier": eff_tier,
+            "can_delegate": bool(can_delegate),
+            "ttl_seconds": eff_ttl,
+        }
+        eff_run = run_id if run_id is not None else self._client.run_id
+        eff_proj = project_id if project_id is not None else self._client.project_id
+        if eff_run is not None:
+            payload["run_id"] = str(eff_run)
+        if eff_proj is not None:
+            payload["project_id"] = str(eff_proj)
+        if user_id is not None:
+            payload["user_id"] = str(user_id)
+        if access_mode is not None:
+            payload["access_mode"] = str(access_mode)
+        if redact_policy is not None:
+            payload["redact_policy"] = _normalize_redact_policy(redact_policy)
+        if redact_scope is not None:
+            payload["redact_scope"] = str(redact_scope)
+        res = self._client._request(
+            "POST",
+            f"/v1/agents/{urllib.parse.quote(clean_agent)}/tokens",
+            payload,
+        )
+        return res if isinstance(res, dict) else {"agent_id": clean_agent}
+
+    def revoke(self, agent_id: str) -> dict[str, Any]:
+        """Revoke all delegated tokens for `agent_id` (`POST /v1/agents/{agent_id}/revoke`)."""
+        clean_agent = str(agent_id).strip()
+        res = self._client._request(
+            "POST",
+            f"/v1/agents/{urllib.parse.quote(clean_agent)}/revoke",
+            {},
+        )
+        return res if isinstance(res, dict) else {"agent_id": clean_agent, "status": "revoked"}
+
+    def revoke_all(self) -> dict[str, Any]:
+        """Revoke all delegated swarm tokens across the workspace (`POST /v1/agents/revoke-all`)."""
+        res = self._client._request("POST", "/v1/agents/revoke-all", {})
+        return res if isinstance(res, dict) else {"status": "revoked_all"}
+
 
 class _AsyncAgentsManager:
     """Async counterpart to `_AgentsManager` for `AsyncMemoryClient.agents`."""
@@ -1357,6 +1661,15 @@ class _AsyncAgentsManager:
 
     async def delete(self, agent_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync_agents.delete, agent_id)
+
+    async def mint_token(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_agents.mint_token, agent_id, **kwargs)
+
+    async def revoke(self, agent_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_agents.revoke, agent_id, **kwargs)
+
+    async def revoke_all(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_agents.revoke_all)
 
 
 class _ProjectManager:
@@ -1496,6 +1809,7 @@ class AsyncMemoryClient:
         base_url: str | None = None,
         org_id: str | None = None,
         project_id: str | None = None,
+        run_id: str | None = None,
         agent_id: str | None = None,
         caller_agent_id: str | None = None,
         redact_policy: str | list[str] | None = None,
@@ -1510,6 +1824,7 @@ class AsyncMemoryClient:
             base_url=base_url,
             org_id=org_id,
             project_id=project_id,
+            run_id=run_id,
             agent_id=agent_id,
             caller_agent_id=caller_agent_id,
             redact_policy=redact_policy,
@@ -1523,6 +1838,7 @@ class AsyncMemoryClient:
         self.host = self._sync.host
         self.org_id = self._sync.org_id
         self.project_id = self._sync.project_id
+        self.run_id = self._sync.run_id
         self.agent_id = self._sync.agent_id
         self.caller_agent_id = self._sync.caller_agent_id
         self.redact_policy = self._sync.redact_policy
@@ -1531,6 +1847,10 @@ class AsyncMemoryClient:
         self.timeout_s = self._sync.timeout_s
         self.project = _AsyncProjectManager(self._sync.project)
         self.agents = _AsyncAgentsManager(self._sync.agents)
+
+    @property
+    def last_vault_revision(self) -> int:
+        return self._sync.last_vault_revision
 
     async def close(self) -> None:
         await asyncio.to_thread(self._sync.close)
@@ -1546,6 +1866,22 @@ class AsyncMemoryClient:
 
     async def query(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.query, prompt, **kwargs)
+
+    async def decide(
+        self,
+        state: Any,
+        questions: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.decide, state, questions, **kwargs)
+
+    async def systemone(
+        self,
+        state: Any,
+        questions: dict[str, dict[str, Any]] | list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.systemone, state, questions, **kwargs)
 
     async def forget(self, document_ids: Any = None, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.forget, document_ids, **kwargs)
@@ -1695,7 +2031,22 @@ class AsyncMemoryClient:
 
     delete_agent_policy = delete_agent
 
+    async def mint_worker_token(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        return await self.agents.mint_token(agent_id, **kwargs)
+
+    async def revoke_agent_tokens(self, agent_id: str) -> dict[str, Any]:
+        return await self.agents.revoke(agent_id)
+
+    async def revoke_all_tokens(self) -> dict[str, Any]:
+        return await self.agents.revoke_all()
+
+    async def promote_run(self, run_id: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.promote_run, run_id, **kwargs)
+
+    list_memories = get_all
+
     getAll = get_all
+    listMemories = get_all
     deleteAll = delete_all
     batchUpdate = batch_update
     batchDelete = batch_delete
@@ -1709,6 +2060,10 @@ class AsyncMemoryClient:
     upsertAgentPolicy = upsert_agent_policy
     deleteAgent = delete_agent
     deleteAgentPolicy = delete_agent_policy
+    mintWorkerToken = mint_worker_token
+    revokeAgentTokens = revoke_agent_tokens
+    revokeAllTokens = revoke_all_tokens
+    promoteRun = promote_run
 
 
 SlashMLClient = MemoryClient

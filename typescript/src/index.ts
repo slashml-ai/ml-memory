@@ -64,6 +64,8 @@ export interface MemoryClientOptions {
   org_id?: string;
   projectId?: string;
   project_id?: string;
+  runId?: string;
+  run_id?: string;
   agentId?: string;
   agent_id?: string;
   callerAgentId?: string;
@@ -86,6 +88,10 @@ export interface MemoryFilters {
   appId?: string | null;
   run_id?: string | null;
   runId?: string | null;
+  project_id?: string | null;
+  projectId?: string | null;
+  inherit_scopes?: boolean;
+  inheritScopes?: boolean;
   metadata?: Record<string, unknown> | null;
   filters?: Record<string, unknown> | null;
   redact_policy?: RedactPolicy;
@@ -208,6 +214,63 @@ export interface ConfigureAgentOptions {
   metadata?: Record<string, unknown>;
 }
 
+export interface MintWorkerTokenOptions {
+  tier?: string;
+  run_id?: string | null;
+  runId?: string | null;
+  project_id?: string | null;
+  projectId?: string | null;
+  access_mode?: AccessMode;
+  accessMode?: AccessMode;
+  redact_policy?: RedactPolicy;
+  redactPolicy?: RedactPolicy;
+  redact_scope?: RedactScope;
+  redactScope?: RedactScope;
+  ttl_seconds?: number;
+  ttlSeconds?: number;
+  can_delegate?: boolean;
+  canDelegate?: boolean;
+}
+
+export interface PromoteRunOptions {
+  run_id?: string | null;
+  runId?: string | null;
+  target_project_id?: string | null;
+  targetProjectId?: string | null;
+  target_user_id?: string | null;
+  targetUserId?: string | null;
+  memory_ids?: string[] | null;
+  memoryIds?: string[] | null;
+  discard_unpromoted?: boolean;
+  discardUnpromoted?: boolean;
+  caller_agent_id?: string | null;
+  callerAgentId?: string | null;
+}
+
+export interface GuardToolsOptions {
+  client?: MemoryClient;
+  apiKey?: string;
+  api_key?: string;
+  baseUrl?: string;
+  base_url?: string;
+  userId?: string;
+  user_id?: string;
+  projectId?: string | null;
+  project_id?: string | null;
+  runId?: string | null;
+  run_id?: string | null;
+  callerAgentId?: string | null;
+  caller_agent_id?: string | null;
+  redactOutputs?: boolean;
+  redact_outputs?: boolean;
+  redactPolicy?: RedactPolicy;
+  redact_policy?: RedactPolicy;
+  onBlock?: "return_error" | "return_object" | "raise";
+  on_block?: "return_error" | "return_object" | "raise";
+  failMode?: "open" | "closed";
+  fail_mode?: "open" | "closed";
+}
+
 export interface InterveneOptions {
   hook_event_name?: string;
   hookEventName?: string;
@@ -229,8 +292,18 @@ export interface InterveneOptions {
   userId?: string | null;
   project_id?: string | null;
   projectId?: string | null;
+  run_id?: string | null;
+  runId?: string | null;
   session_id?: string | null;
   sessionId?: string | null;
+  strict_pretool_block?: boolean;
+  strictPretoolBlock?: boolean;
+  passive_writes_only?: boolean;
+  passiveWritesOnly?: boolean;
+  source_ref?: string | null;
+  sourceRef?: string | null;
+  inherit_scopes?: boolean;
+  inheritScopes?: boolean;
   model?: string;
   commit_writes?: boolean;
   commitWrites?: boolean;
@@ -272,6 +345,25 @@ export class SlashMLAPIError extends Error {
     this.statusCode = statusCode;
     this.status = statusCode;
     this.details = details;
+  }
+}
+
+export class SlashMLToolBlockedError extends Error {
+  public readonly toolName: string;
+  public readonly ruleIds: string[];
+  public readonly rawResponse: Record<string, unknown>;
+
+  constructor(
+    toolName: string,
+    message: string,
+    ruleIds: string[] = [],
+    rawResponse: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "SlashMLToolBlockedError";
+    this.toolName = toolName;
+    this.ruleIds = ruleIds;
+    this.rawResponse = rawResponse;
   }
 }
 
@@ -469,6 +561,57 @@ export class AgentsManager {
       `/v1/agents/${encodeURIComponent(String(agentId).trim())}/`,
     );
   }
+
+  public async mintToken(
+    agentId: string,
+    options: MintWorkerTokenOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const effRunId = options.run_id ?? options.runId ?? this.client.runId;
+    const effProjectId = options.project_id ?? options.projectId ?? this.client.projectId;
+    const payload: Record<string, unknown> = {
+      tier: options.tier ?? "worker",
+      ttl_seconds: options.ttl_seconds ?? options.ttlSeconds ?? 7200,
+      can_delegate: Boolean(options.can_delegate ?? options.canDelegate ?? false),
+    };
+    if (effRunId) payload.run_id = effRunId;
+    if (effProjectId) payload.project_id = effProjectId;
+    const accessMode = options.access_mode ?? options.accessMode;
+    if (accessMode !== undefined) payload.access_mode = accessMode;
+    const redactPolicy = options.redact_policy ?? options.redactPolicy;
+    if (redactPolicy !== undefined) {
+      payload.redact_policy = normalizeRedactPolicy(redactPolicy);
+    }
+    const redactScope = options.redact_scope ?? options.redactScope;
+    if (redactScope !== undefined) payload.redact_scope = redactScope;
+    return this.client.request(
+      "POST",
+      `/v1/agents/${encodeURIComponent(String(agentId).trim())}/tokens`,
+      { jsonBody: payload },
+    );
+  }
+
+  public async mint_token(
+    agentId: string,
+    options: MintWorkerTokenOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.mintToken(agentId, options);
+  }
+
+  public async revoke(agentId: string): Promise<Record<string, unknown>> {
+    return this.client.request(
+      "POST",
+      `/v1/agents/${encodeURIComponent(String(agentId).trim())}/revoke`,
+      { jsonBody: {} },
+    );
+  }
+
+  public async revokeAll(): Promise<Record<string, unknown>> {
+    return this.client.request("POST", "/v1/agents/revoke-all", { jsonBody: {} });
+  }
+
+  public async revoke_all(): Promise<Record<string, unknown>> {
+    return this.revokeAll();
+  }
 }
 
 export class MemoryClient {
@@ -476,6 +619,7 @@ export class MemoryClient {
   public readonly baseUrl: string;
   public readonly orgId: string | null;
   public readonly projectId: string | null;
+  public readonly runId: string | null;
   public readonly agentId: string | null;
   public readonly callerAgentId: string | null;
   public readonly redactPolicy: string | string[] | null;
@@ -484,6 +628,7 @@ export class MemoryClient {
   public readonly timeoutMs: number;
   public readonly project: ProjectManager;
   public readonly agents: AgentsManager;
+  public lastVaultRevision: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: MemoryClientOptions = {}) {
@@ -512,6 +657,11 @@ export class MemoryClient {
       options.caller_agent_id ??
       getEnv("SLASHML_AGENT_ID") ??
       null;
+    const rawRunId =
+      options.runId ??
+      options.run_id ??
+      getEnv("SLASHML_RUN_ID") ??
+      null;
     const rawRedactPolicy =
       options.redactPolicy ??
       options.redact_policy ??
@@ -527,6 +677,7 @@ export class MemoryClient {
     this.baseUrl = resolvedUrl.replace(/\/+$/, "");
     this.orgId = options.orgId || options.org_id || getEnv("SLASHML_ORG_ID") || null;
     this.projectId = options.projectId || options.project_id || getEnv("SLASHML_PROJECT_ID") || null;
+    this.runId = rawRunId && String(rawRunId).trim() ? String(rawRunId).trim() : null;
     this.agentId = rawAgentId && String(rawAgentId).trim() ? String(rawAgentId).trim() : null;
     this.callerAgentId = this.agentId;
     this.redactPolicy = normalizeRedactPolicy(rawRedactPolicy);
@@ -536,6 +687,7 @@ export class MemoryClient {
         : null;
     this.model = resolvedModel;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.lastVaultRevision = 0;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.project = new ProjectManager(this);
     this.agents = new AgentsManager(this);
@@ -617,6 +769,9 @@ export class MemoryClient {
     if (this.projectId) {
       headers["X-SlashML-Project-Id"] = this.projectId;
     }
+    if (this.runId) {
+      headers["X-SlashML-Run-Id"] = this.runId;
+    }
     if (this.agentId) {
       headers["X-SlashML-Agent-Id"] = this.agentId;
     }
@@ -636,6 +791,18 @@ export class MemoryClient {
         body: options.jsonBody !== undefined ? JSON.stringify(options.jsonBody) : undefined,
         signal: controller.signal,
       });
+
+      const revHdr =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("x-slashml-vault-revision") ||
+            response.headers.get("X-SlashML-Vault-Revision")
+          : null;
+      if (revHdr) {
+        const parsedRev = Number.parseInt(String(revHdr).trim(), 10);
+        if (Number.isFinite(parsedRev) && parsedRev > this.lastVaultRevision) {
+          this.lastVaultRevision = parsedRev;
+        }
+      }
 
       const rawText = await response.text();
       let parsed: Record<string, unknown> = {};
@@ -708,6 +875,95 @@ export class MemoryClient {
       callerAgentId: options.caller_agent_id ?? options.callerAgentId,
     });
     return this.request("POST", "/v1/memory/query", { jsonBody: payload, headers });
+  }
+
+  public async decide(options: {
+    state: unknown;
+    questions: Array<Record<string, unknown>>;
+    memory_scope?: {
+      project_id?: string;
+      user_id?: string;
+      top_k?: number;
+      include_rules?: boolean;
+    };
+    memoryScope?: {
+      projectId?: string;
+      userId?: string;
+      topK?: number;
+      includeRules?: boolean;
+    };
+    project_id?: string;
+    projectId?: string;
+    user_id?: string;
+    userId?: string;
+    top_k?: number;
+    topK?: number;
+    include_rules?: boolean;
+    includeRules?: boolean;
+    memories?: Array<Record<string, unknown>>;
+    escalate_entropy_threshold?: number;
+    escalateEntropyThreshold?: number;
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      state: options.state,
+      questions: options.questions,
+    };
+    const rawScope = options.memory_scope ?? options.memoryScope;
+    const flatProject = options.project_id ?? options.projectId;
+    const flatUser = options.user_id ?? options.userId;
+    const flatTopK = options.top_k ?? options.topK;
+    const flatIncludeRules = options.include_rules ?? options.includeRules;
+    if (rawScope !== undefined) {
+      const s = rawScope as Record<string, unknown>;
+      const scope: Record<string, unknown> = {};
+      if (s.project_id ?? s.projectId) scope.project_id = s.project_id ?? s.projectId;
+      if (s.user_id ?? s.userId) scope.user_id = s.user_id ?? s.userId;
+      if (s.top_k !== undefined || s.topK !== undefined) scope.top_k = s.top_k ?? s.topK;
+      if (s.include_rules !== undefined || s.includeRules !== undefined) {
+        scope.include_rules = s.include_rules ?? s.includeRules;
+      }
+      payload.memory_scope = scope;
+    } else if (
+      flatProject !== undefined ||
+      flatUser !== undefined ||
+      flatTopK !== undefined ||
+      flatIncludeRules !== undefined
+    ) {
+      const scope: Record<string, unknown> = { top_k: flatTopK ?? 5 };
+      if (flatProject !== undefined) scope.project_id = flatProject;
+      if (flatUser !== undefined) scope.user_id = flatUser;
+      if (flatIncludeRules !== undefined) scope.include_rules = flatIncludeRules;
+      payload.memory_scope = scope;
+    }
+    if (options.memories !== undefined) {
+      payload.memories = options.memories;
+    }
+    const escThreshold = options.escalate_entropy_threshold ?? options.escalateEntropyThreshold;
+    if (escThreshold !== undefined) {
+      payload.escalate_entropy_threshold = escThreshold;
+    }
+    return this.request("POST", "/v1/decide", { jsonBody: payload });
+  }
+
+  public async systemone(options: {
+    state: unknown;
+    questions: Record<string, Record<string, unknown>> | Array<Record<string, unknown>>;
+    memory_scope?: Record<string, unknown>;
+    memoryScope?: Record<string, unknown>;
+    memories?: Array<Record<string, unknown>>;
+    escalate_entropy_threshold?: number;
+    escalateEntropyThreshold?: number;
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      state: options.state,
+      questions: options.questions,
+    };
+    const scope = options.memory_scope ?? options.memoryScope;
+    if (scope !== undefined) payload.memory_scope = scope;
+    if (options.memories !== undefined) payload.memories = options.memories;
+    const escThreshold = options.escalate_entropy_threshold ?? options.escalateEntropyThreshold;
+    if (escThreshold !== undefined) payload.escalate_entropy_threshold = escThreshold;
+    return this.request("POST", "/v1/systemone", { jsonBody: payload });
   }
 
   public async forget(
@@ -928,6 +1184,74 @@ export class MemoryClient {
     return this.agents.delete(agentId);
   }
 
+  public async mintWorkerToken(
+    agentId: string,
+    options: MintWorkerTokenOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.agents.mintToken(agentId, options);
+  }
+
+  public async mint_worker_token(
+    agentId: string,
+    options: MintWorkerTokenOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.agents.mintToken(agentId, options);
+  }
+
+  public async revokeAgentTokens(agentId: string): Promise<Record<string, unknown>> {
+    return this.agents.revoke(agentId);
+  }
+
+  public async revoke_agent_tokens(agentId: string): Promise<Record<string, unknown>> {
+    return this.agents.revoke(agentId);
+  }
+
+  public async revokeAllTokens(): Promise<Record<string, unknown>> {
+    return this.agents.revokeAll();
+  }
+
+  public async revoke_all_tokens(): Promise<Record<string, unknown>> {
+    return this.agents.revokeAll();
+  }
+
+  public async promoteRun(
+    runIdOrOptions?: string | PromoteRunOptions,
+    options: PromoteRunOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const isStr = typeof runIdOrOptions === "string";
+    const opts: PromoteRunOptions = isStr
+      ? { ...options, run_id: runIdOrOptions }
+      : { ...(runIdOrOptions ?? {}), ...options };
+    const effRunId = opts.run_id ?? opts.runId ?? this.runId;
+    if (!effRunId) {
+      throw new SlashMLAPIError(
+        400,
+        "runId is required for promoteRun (pass runId or set SLASHML_RUN_ID).",
+      );
+    }
+    const payload: Record<string, unknown> = {
+      run_id: effRunId,
+      discard_unpromoted: Boolean(opts.discard_unpromoted ?? opts.discardUnpromoted ?? false),
+    };
+    const targetProject = opts.target_project_id ?? opts.targetProjectId ?? this.projectId;
+    if (targetProject) payload.target_project_id = targetProject;
+    const targetUser = opts.target_user_id ?? opts.targetUserId;
+    if (targetUser) payload.target_user_id = targetUser;
+    const memoryIds = opts.memory_ids ?? opts.memoryIds;
+    if (memoryIds !== undefined && memoryIds !== null) payload.memory_ids = memoryIds;
+    const headers = this.applyLifecycleDefaults(payload, {
+      callerAgentId: opts.caller_agent_id ?? opts.callerAgentId,
+    });
+    return this.request("POST", "/v1/memory/promote", { jsonBody: payload, headers });
+  }
+
+  public async promote_run(
+    runIdOrOptions?: string | PromoteRunOptions,
+    options: PromoteRunOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.promoteRun(runIdOrOptions, options);
+  }
+
   public async intervene(
     textOrPayload: string | InterveneOptions,
     options: InterveneOptions = {},
@@ -939,7 +1263,12 @@ export class MemoryClient {
     const resolvedText = opts.text ?? opts.prompt ?? "";
     const resolvedModel = opts.model ?? this.model;
     const resolvedProjectId = opts.project_id ?? opts.projectId ?? this.projectId ?? null;
+    const resolvedRunId = opts.run_id ?? opts.runId ?? this.runId ?? null;
     const resolvedSessionId = opts.session_id ?? opts.sessionId ?? null;
+    const strictBlock = opts.strict_pretool_block ?? opts.strictPretoolBlock;
+    const passiveWritesOnly = opts.passive_writes_only ?? opts.passiveWritesOnly;
+    const sourceRef = opts.source_ref ?? opts.sourceRef ?? undefined;
+    const inheritScopes = opts.inherit_scopes ?? opts.inheritScopes;
     const lastAssistantMsg =
       opts.last_assistant_message ?? opts.lastAssistantMessage ?? undefined;
     const stopHookActive =
@@ -958,7 +1287,12 @@ export class MemoryClient {
       tool_response: opts.tool_response ?? opts.toolResponse ?? null,
       user_id: opts.user_id ?? opts.userId ?? "default",
       ...(resolvedProjectId ? { project_id: resolvedProjectId } : {}),
+      ...(resolvedRunId ? { run_id: resolvedRunId } : {}),
       ...(resolvedSessionId ? { session_id: resolvedSessionId } : {}),
+      ...(strictBlock !== undefined ? { strict_pretool_block: Boolean(strictBlock) } : {}),
+      ...(passiveWritesOnly ? { passive_writes_only: true } : {}),
+      ...(sourceRef ? { source_ref: String(sourceRef) } : {}),
+      ...(inheritScopes !== undefined ? { inherit_scopes: Boolean(inheritScopes) } : {}),
       model: resolvedModel,
       commit_writes: opts.commit_writes ?? opts.commitWrites ?? true,
       top_k: opts.top_k ?? opts.topK ?? 5,
@@ -974,6 +1308,36 @@ export class MemoryClient {
       callerAgentId: opts.caller_agent_id ?? opts.callerAgentId,
     });
     return this.request("POST", "/v1/memory/intervene", { jsonBody: payload, headers });
+  }
+
+  public async getContextLoop(
+    options: { event_type?: string; scope?: string; limit?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const params: Record<string, string | number> = { limit: options.limit ?? 50 };
+    if (options.event_type) params.event_type = options.event_type;
+    if (options.scope) params.scope = options.scope;
+    return this.request("GET", "/v1/memory/context-loop", { params });
+  }
+
+  public async setContextLoopPolicy(options: {
+    mode?: "active" | "shadow" | "bypass";
+    bypass_ttl_seconds?: number;
+    auto_mute_enabled?: boolean;
+    reason?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("PUT", "/v1/memory/context-loop/policy", { jsonBody: options });
+  }
+
+  public async undoContextEvent(eventId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/memory/context-events/${encodeURIComponent(eventId)}/undo`, {
+      jsonBody: {},
+    });
+  }
+
+  public async restoreContextEvent(eventId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/memory/context-events/${encodeURIComponent(eventId)}/restore`, {
+      jsonBody: {},
+    });
   }
 
   public async status(options: StatusOptions = {}): Promise<Record<string, unknown>> {
@@ -1019,7 +1383,10 @@ export class MemoryClient {
       user_id: options.user_id ?? options.userId ?? null,
       agent_id: options.agent_id ?? options.agentId ?? null,
       app_id: options.app_id ?? options.appId ?? null,
-      run_id: options.run_id ?? options.runId ?? null,
+      run_id: options.run_id ?? options.runId ?? this.runId ?? null,
+      ...(options.project_id ?? options.projectId ?? this.projectId
+        ? { project_id: options.project_id ?? options.projectId ?? this.projectId }
+        : {}),
       metadata: options.metadata ?? {},
       infer: options.infer ?? true,
       model: this.model,
@@ -1046,12 +1413,16 @@ export class MemoryClient {
     const query = isObj ? queryOrOptions.query : queryOrOptions;
     const opts: SearchMemoryOptions = isObj ? queryOrOptions : options;
     const effectiveLimit = opts.top_k ?? opts.topK ?? opts.limit ?? 5;
+    const inheritScopes = opts.inherit_scopes ?? opts.inheritScopes;
+    const effProj = opts.project_id ?? opts.projectId ?? this.projectId;
     const payload: Record<string, unknown> = {
       query,
       user_id: opts.user_id ?? opts.userId ?? null,
       agent_id: opts.agent_id ?? opts.agentId ?? null,
       app_id: opts.app_id ?? opts.appId ?? null,
-      run_id: opts.run_id ?? opts.runId ?? null,
+      run_id: opts.run_id ?? opts.runId ?? this.runId ?? null,
+      ...(effProj ? { project_id: effProj } : {}),
+      ...(inheritScopes !== undefined ? { inherit_scopes: Boolean(inheritScopes) } : {}),
       limit: effectiveLimit,
       top_k: effectiveLimit,
       filters: opts.filters ?? opts.metadata ?? null,
@@ -1082,6 +1453,7 @@ export class MemoryClient {
       options.redact_policy ?? options.redactPolicy ?? this.redactPolicy,
     );
     const effScope = options.redact_scope ?? options.redactScope ?? this.redactScope;
+    const inheritScopes = options.inherit_scopes ?? options.inheritScopes;
     const headers = this.applyLifecycleDefaults(undefined, {
       callerAgentId: options.caller_agent_id ?? options.callerAgentId,
     });
@@ -1091,7 +1463,9 @@ export class MemoryClient {
           user_id: options.user_id ?? options.userId ?? undefined,
           agent_id: options.agent_id ?? options.agentId ?? undefined,
           app_id: options.app_id ?? options.appId ?? undefined,
-          run_id: options.run_id ?? options.runId ?? undefined,
+          run_id: options.run_id ?? options.runId ?? this.runId ?? undefined,
+          project_id: options.project_id ?? options.projectId ?? this.projectId ?? undefined,
+          inherit_scopes: inheritScopes !== undefined ? Boolean(inheritScopes) : undefined,
           limit: options.limit ?? 100,
           redact_policy: Array.isArray(effPolicy) ? effPolicy.join(",") : (effPolicy ?? undefined),
           redact_scope: effScope ?? undefined,
@@ -1507,6 +1881,7 @@ export class Memory extends MemoryClient {
         (configDict.host as string),
       orgId: (configDict.org_id as string) || (configDict.orgId as string),
       projectId: (configDict.project_id as string) || (configDict.projectId as string),
+      runId: (configDict.run_id as string) || (configDict.runId as string),
       agentId:
         (configDict.agent_id as string) ||
         (configDict.agentId as string) ||
@@ -1535,5 +1910,239 @@ export class SlashMLMemory extends MemoryClient {}
 export class SlashMLClient extends MemoryClient {}
 export class AsyncSlashMLMemory extends MemoryClient {}
 export class AsyncSlashMLClient extends MemoryClient {}
+
+function resolveGuardClient(options: GuardToolsOptions = {}): MemoryClient {
+  if (options.client instanceof MemoryClient) {
+    return options.client;
+  }
+  return new MemoryClient({
+    apiKey: options.apiKey ?? options.api_key,
+    baseUrl: options.baseUrl ?? options.base_url,
+    projectId: options.projectId ?? options.project_id ?? undefined,
+    runId: options.runId ?? options.run_id ?? undefined,
+    agentId: options.callerAgentId ?? options.caller_agent_id ?? undefined,
+    redactPolicy: options.redactPolicy ?? options.redact_policy,
+  });
+}
+
+function normalizeGuardInput(args: unknown[]): Record<string, unknown> {
+  if (args.length === 0) return {};
+  const first = args[0];
+  if (first && typeof first === "object" && !Array.isArray(first)) {
+    return { ...(first as Record<string, unknown>) };
+  }
+  if (args.length === 1) {
+    return { input: first };
+  }
+  return { args };
+}
+
+async function evaluateTsPretoolGuard(
+  client: MemoryClient,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  options: GuardToolsOptions,
+): Promise<{
+  blocked: boolean;
+  message: string;
+  ruleIds: string[];
+  raw: Record<string, unknown>;
+}> {
+  const failMode = String(options.failMode ?? options.fail_mode ?? "open").toLowerCase();
+  const promptText = `${toolName} ${JSON.stringify(toolInput)}`;
+  try {
+    const res = await client.intervene(promptText, {
+      hook_event_name: "PreToolUse",
+      tool_name: toolName,
+      tool_input: toolInput,
+      user_id: options.userId ?? options.user_id ?? "default",
+      project_id: options.projectId ?? options.project_id ?? client.projectId,
+      run_id: options.runId ?? options.run_id ?? client.runId,
+      strict_pretool_block: true,
+      commit_writes: false,
+      redact_policy: options.redactPolicy ?? options.redact_policy,
+      caller_agent_id: options.callerAgentId ?? options.caller_agent_id ?? client.agentId,
+    });
+    const decision = String(
+      res.action ?? res.intervention_severity ?? res.decision ?? "",
+    ).toUpperCase();
+    const sev = String(res.intervention_severity ?? "").toUpperCase();
+    const hookEnv =
+      res.hook_output && typeof res.hook_output === "object"
+        ? (res.hook_output as Record<string, unknown>)
+        : res;
+    const hookOut =
+      hookEnv.hookSpecificOutput && typeof hookEnv.hookSpecificOutput === "object"
+        ? (hookEnv.hookSpecificOutput as Record<string, unknown>)
+        : res.hookSpecificOutput && typeof res.hookSpecificOutput === "object"
+          ? (res.hookSpecificOutput as Record<string, unknown>)
+          : {};
+    const perm = String(hookOut.permissionDecision ?? "").toLowerCase();
+    const blocked = decision === "BLOCK" || sev === "BLOCK" || perm === "deny";
+    if (!blocked) {
+      return { blocked: false, message: "", ruleIds: [], raw: res };
+    }
+    let msg =
+      String(hookOut.permissionDecisionReason ?? "").trim() ||
+      String(res.intervention_message ?? "").trim() ||
+      String(res.whisper ?? "").trim() ||
+      String(res.reason ?? "").trim() ||
+      `[SLASHML GUARDRAIL BLOCK] Tool '${toolName}' blocked by active policy.`;
+    if (!msg.includes("[SLASHML GUARDRAIL BLOCK]")) {
+      msg = `[SLASHML GUARDRAIL BLOCK] ${msg}`;
+    }
+    const rawIds = Array.isArray(res.violated_memory_ids)
+      ? res.violated_memory_ids
+      : Array.isArray(res.whispered_memory_ids)
+        ? res.whispered_memory_ids
+        : [];
+    const ruleIds = rawIds.map((r) => String(r)).filter(Boolean);
+    return { blocked: true, message: msg, ruleIds, raw: res };
+  } catch (err) {
+    if (err instanceof SlashMLAPIError && (err.statusCode === 401 || err.statusCode === 403)) {
+      const msg = `[SLASHML GUARDRAIL BLOCK] Authorization rejected (${err.statusCode}) before executing '${toolName}': ${err.message}`;
+      return { blocked: true, message: msg, ruleIds: [], raw: err.details };
+    }
+    if (failMode === "closed") {
+      const msg = `[SLASHML GUARDRAIL BLOCK] Guardrail error in fail-closed mode for '${toolName}': ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      return { blocked: true, message: msg, ruleIds: [], raw: {} };
+    }
+    return { blocked: false, message: "", ruleIds: [], raw: {} };
+  }
+}
+
+async function scrubTsToolOutput(
+  client: MemoryClient,
+  output: unknown,
+  options: GuardToolsOptions,
+): Promise<unknown> {
+  const redactOutputs = options.redactOutputs ?? options.redact_outputs ?? true;
+  if (!redactOutputs || output === null || output === undefined) {
+    return output;
+  }
+  if (typeof output === "boolean" || typeof output === "number") {
+    return output;
+  }
+  const effPolicy = normalizeRedactPolicy(
+    options.redactPolicy ?? options.redact_policy ?? client.redactPolicy,
+  );
+  if (effPolicy === "off") {
+    return output;
+  }
+  const isStructured = typeof output === "object";
+  let rawText = "";
+  if (typeof output === "string") {
+    rawText = output;
+  } else if (isStructured) {
+    try {
+      rawText = JSON.stringify(output);
+    } catch {
+      rawText = String(output);
+    }
+  } else {
+    return output;
+  }
+  if (!rawText.trim()) {
+    return output;
+  }
+  try {
+    const res = await client.redact({
+      text: rawText,
+      redact_policy: effPolicy ?? undefined,
+      caller_agent_id: options.callerAgentId ?? options.caller_agent_id ?? client.agentId ?? undefined,
+    });
+    const redactedText = res.redacted_text;
+    if (typeof redactedText !== "string" || redactedText === rawText) {
+      return output;
+    }
+    if (isStructured) {
+      try {
+        return JSON.parse(redactedText);
+      } catch {
+        return redactedText;
+      }
+    }
+    return redactedText;
+  } catch {
+    const failMode = String(options.failMode ?? options.fail_mode ?? "open").toLowerCase();
+    if (failMode === "closed") {
+      return "[SLASHML REDACTION ERROR: OUTPUT WITHHELD]";
+    }
+    return output;
+  }
+}
+
+export function guardCallable<T extends (...args: any[]) => any>(
+  fn: T,
+  toolName = "tool",
+  options: GuardToolsOptions = {},
+): (...args: Parameters<T>) => Promise<unknown> {
+  const client = resolveGuardClient(options);
+  const onBlock = options.onBlock ?? options.on_block ?? "return_error";
+  const resolvedName = toolName || fn.name || "tool";
+  return async (...args: Parameters<T>): Promise<unknown> => {
+    const toolInput = normalizeGuardInput(args);
+    const verdict = await evaluateTsPretoolGuard(client, resolvedName, toolInput, options);
+    if (verdict.blocked) {
+      if (onBlock === "raise") {
+        throw new SlashMLToolBlockedError(
+          resolvedName,
+          verdict.message,
+          verdict.ruleIds,
+          verdict.raw,
+        );
+      }
+      if (onBlock === "return_object") {
+        return { error: verdict.message, blocked: true, ruleIds: verdict.ruleIds };
+      }
+      return verdict.message;
+    }
+    const result = await fn(...args);
+    return scrubTsToolOutput(client, result, options);
+  };
+}
+
+/**
+ * 1-line runtime guardrail wrapper for Vercel AI SDK tool maps, LangChain.js tools, or functions.
+ */
+export function guardTools<T>(tools: T, options: GuardToolsOptions = {}): T {
+  const client = resolveGuardClient(options);
+  const mergedOpts: GuardToolsOptions = { ...options, client };
+
+  const wrapItem = (item: any, explicitName?: string): any => {
+    if (typeof item === "function") {
+      return guardCallable(item, explicitName || item.name || "tool", mergedOpts);
+    }
+    if (item && typeof item === "object") {
+      const name = String(explicitName || item.name || "tool");
+      const wrappedObj: Record<string, unknown> = { ...item };
+      for (const methodKey of ["execute", "invoke", "func", "call"]) {
+        if (typeof item[methodKey] === "function") {
+          const origFn = item[methodKey].bind(item);
+          wrappedObj[methodKey] = guardCallable(origFn, name, mergedOpts);
+        }
+      }
+      return wrappedObj;
+    }
+    return item;
+  };
+
+  if (typeof tools === "function") {
+    return wrapItem(tools) as T;
+  }
+  if (Array.isArray(tools)) {
+    return tools.map((t) => wrapItem(t)) as unknown as T;
+  }
+  if (tools && typeof tools === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(tools as Record<string, unknown>)) {
+      out[key] = wrapItem(val, key);
+    }
+    return out as T;
+  }
+  return tools;
+}
 
 export default Memory;

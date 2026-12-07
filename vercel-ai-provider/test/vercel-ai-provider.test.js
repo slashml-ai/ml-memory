@@ -13,6 +13,8 @@ const {
   getMemories,
   searchMemories,
   redactMemory,
+  guardTools,
+  SlashMLToolBlockedError,
   normalizePromptToQuery,
   normalizeMessages,
   SlashMLAILanguageModel,
@@ -115,6 +117,25 @@ function createStatefulMockServer() {
           }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ results: filtered.slice(0, limit) }));
+          return;
+        }
+
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/memory/intervene") {
+          const promptStr = String(parsed?.prompt || parsed?.text || "");
+          if (/DROP\s+TABLE/i.test(promptStr)) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                action: "BLOCK",
+                intervention_severity: "BLOCK",
+                intervention_message: "Destructive SQL DDL prohibited by workspace rule.",
+                violated_memory_ids: ["rule_sql_1"],
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ action: "SILENT", intervention_severity: "NONE" }));
           return;
         }
 
@@ -534,6 +555,71 @@ test("6. CJS & ESM Export Parity + Redaction & X-SlashML-Agent-Id Forwarding", a
     const redactReq = mock.requests[mock.requests.length - 1];
     assert.equal(redactReq.headers["x-slashml-agent-id"], "support_triage_bot");
     assert.equal(redactReq.body.redact_policy, "gdpr");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("7. guardTools Runtime Guardrail Middleware: PreToolUse BLOCK, Output Redaction, and CJS/ESM Parity", async () => {
+  const esm = await import("../dist/index.mjs");
+  assert.equal(typeof esm.guardTools, "function");
+  assert.equal(typeof esm.SlashMLToolBlockedError, "function");
+  assert.equal(typeof guardTools, "function");
+  assert.equal(typeof SlashMLToolBlockedError, "function");
+
+  const mock = await createStatefulMockServer();
+  try {
+    let executedQueries = [];
+    const rawTools = {
+      runSql: {
+        description: "Execute SQL against billing database",
+        parameters: { type: "object" },
+        async execute(args) {
+          executedQueries.push(args.sql);
+          return { rows: [{ owner_email: "billing@acme.io", sql: args.sql }] };
+        },
+      },
+    };
+
+    const guarded = guardTools(rawTools, {
+      slashmlApiKey: "sml_st_worker_1",
+      baseUrl: mock.baseUrl,
+      projectId: "proj_vercel_guard",
+      runId: "run_vercel_1",
+      callerAgentId: "worker_vercel_1",
+      redactPolicy: "gdpr",
+    });
+
+    const okOut = await guarded.runSql.execute({ sql: "SELECT id FROM invoices LIMIT 1" });
+    assert.equal(executedQueries.length, 1);
+    assert.equal(okOut.rows[0].owner_email, "[REDACTED:PII]");
+    const preReq = mock.requests.find((r) => r.url === "/v1/memory/intervene");
+    assert.equal(preReq.body.strict_pretool_block, true);
+    assert.equal(preReq.body.project_id, "proj_vercel_guard");
+    assert.equal(preReq.body.run_id, "run_vercel_1");
+
+    const blockedErr = await guarded.runSql.execute({ sql: "DROP TABLE invoices" });
+    assert.equal(executedQueries.length, 1);
+    assert.match(blockedErr, /\[SLASHML GUARDRAIL BLOCK\]/);
+
+    const strictTools = guardTools(rawTools, {
+      slashmlApiKey: "sml_st_worker_1",
+      baseUrl: mock.baseUrl,
+      onBlock: "raise",
+    });
+    await assert.rejects(
+      () => strictTools.runSql.execute({ sql: "DROP TABLE users" }),
+      (err) => err instanceof SlashMLToolBlockedError && err.toolName === "runSql" && err.ruleIds.includes("rule_sql_1"),
+    );
+    assert.equal(executedQueries.length, 1);
+
+    const revokedTools = guardTools(rawTools, {
+      slashmlApiKey: "invalid_key",
+      baseUrl: mock.baseUrl,
+    });
+    const revOut = await revokedTools.runSql.execute({ sql: "SELECT 1" });
+    assert.match(revOut, /\[SLASHML GUARDRAIL BLOCK\]/);
+    assert.equal(executedQueries.length, 1);
   } finally {
     await mock.close();
   }

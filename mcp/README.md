@@ -45,12 +45,29 @@ npx -y @slashml/mcp@latest --install-hooks --api-key "$SLASHML_API_KEY"
 6. `index_repository` -- Index a git repository for code search and bug localization.
 7. `search_code_by_behavior` -- Search indexed repository symbols by behavioral or architectural description.
 8. `find_bug_candidates` -- Rank likely bug locations across a repository from symptoms and stack traces.
-9. `add_memory` *(opt-in via `--enable-write-tool`; ambient lifecycle hooks assimilate memories automatically by default)* -- Explicitly store a persistent conversational memory, user preference, or operational rule.
+9. `decide` -- Evaluate typed probabilistic decisions (`choice`, `noul`, `score`) over a current state with calibrated probabilities, optionally conditioned on top-`k` active memories retrieved from the workspace vault.
+10. `add_memory` *(opt-in via `--enable-write-tool`; ambient lifecycle hooks assimilate memories automatically by default)* -- Explicitly store a persistent conversational memory, user preference, or operational rule.
 
 ## Per-Agent Access & Redaction Environment Variables
 - `SLASHML_AGENT_ID` (or `--agent-id`): Attaches `X-SlashML-Agent-Id` to enforce per-agent `read_write` / `read_only` access modes and redaction clearances configured in `https://app.slashml.ai` (**Redaction & Access**).
 - `SLASHML_REDACT_POLICY` (or `--redact-policy`): Default redaction policy preset or comma-separated buckets.
 - `SLASHML_REDACT_SCOPE` (or `--redact-scope`): `memorize_and_recall` or `recall_only`.
+- `SLASHML_RUN_ID` / `SLASHML_PROJECT_ID` (or `--run` / `--project`): Scope memories and guardrails to an active swarm run and project.
+
+## Swarm Guardrails & CLI Commands
+```bash
+# Wrap any stdio or HTTP MCP server with synchronous policy blocking & output redaction
+npx -y @slashml/mcp wrap-mcp -- npx -y @modelcontextprotocol/server-postgres "$DATABASE_URL"
+npx -y @slashml/mcp wrap-mcp --url https://mcp.example.com/mcp
+
+# Install container PATH shims for mutating shell commands
+npx -y @slashml/mcp install-shell-guards --bin-dir /usr/local/slashml-guards/bin
+
+# Mint scoped worker tokens, promote validated run findings, or revoke tokens instantly
+npx -y @slashml/mcp mint-token --agent worker-1 --tier worker --run run_42 --project proj_payments --print-env
+npx -y @slashml/mcp promote --run run_42 --project proj_payments --discard-unpromoted
+npx -y @slashml/mcp revoke-token --agent worker-1
+```
 
 ## License
 Apache-2.0. Connects to the SlashML Cloud Service (`https://api.slashml.ai`).

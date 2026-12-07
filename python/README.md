@@ -92,6 +92,71 @@ recalled = triage.search("Who is the billing contact?", user_id="developer_1")
 python -m slashml.mcp_server --install-hooks --api-key "$SLASHML_API_KEY" --agent-id "coding_agent" --redact-policy "soc2_coding"
 ```
 
+### 5. Swarm Memory, Delegated Tokens & Runtime Guardrails
+
+Mint scoped worker tokens, share live findings within a `run_id`, promote validated findings to durable project memory, and wrap any Python tool or agent framework (`LangGraph`, `CrewAI`, `OpenAI Agents SDK`) with synchronous pre-execution guardrails and agent-scoped output redaction:
+
+```python
+from slashml import (
+    MemoryClient,
+    guard_tools,
+    SlashMLGuardedToolNode,
+    SlashMLCrewGuard,
+    SlashMLAgentHooks,
+)
+
+coord = MemoryClient(api_key="sml_live_...", project_id="proj_payments")
+worker_tok = coord.mint_worker_token(
+    "worker-1",
+    tier="worker",
+    run_id="run_42",
+    project_id="proj_payments",
+    redact_policy="soc2_coding",
+)["token"]
+
+worker = MemoryClient(api_key=worker_tok, project_id="proj_payments", run_id="run_42")
+
+def run_sql(sql: str) -> str:
+    return execute_query(sql)
+
+# 1-line synchronous PreToolUse guardrail + automatic output redaction
+safe_run_sql = guard_tools(run_sql, client=worker)
+
+# Promote validated run findings to durable project memory, then revoke worker tokens
+coord.promote_run("run_42", target_project_id="proj_payments", discard_unpromoted=True)
+coord.revoke_agent_tokens("worker-1")
+```
+
+### 6. Stateful Decisions (`POST /v1/decide` & `POST /v1/systemone`)
+
+Evaluate structured `choice`, `noul`, and `score` questions over any text or JSON state, optionally conditioned on top-`k` active memories retrieved from your workspace vault:
+
+```python
+from slashml import MemoryClient
+
+client = MemoryClient(api_key="sml_live_...")
+
+res = client.decide(
+    state={"service": "payments-api", "action": "deploy_prod", "day": "Friday"},
+    questions=[
+        {
+            "id": "action",
+            "kind": "choice",
+            "prompt": "Select handling action.",
+            "options": ["approve", "block", "escalate"],
+        },
+        {
+            "id": "violates_rule",
+            "kind": "noul",
+            "prompt": "Does this request violate an active rule?",
+        },
+    ],
+    project_id="payments-api",
+    top_k=5,
+)
+print(res["decisions"], res["active_memory_ids"])
+```
+
 ## License
 
 Apache-2.0

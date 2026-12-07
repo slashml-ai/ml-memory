@@ -7,6 +7,7 @@ export const {
   DEFAULT_MODEL,
   DEFAULT_TIMEOUT_MS,
   SlashMLAPIError,
+  SlashMLToolBlockedError,
   ProjectManager,
   AgentsManager,
   MemoryClient,
@@ -17,6 +18,8 @@ export const {
   SlashMLClient,
   AsyncSlashMLMemory,
   AsyncSlashMLClient,
+  guardCallable,
+  guardTools,
 } = cjs;
 
 export default cjs;

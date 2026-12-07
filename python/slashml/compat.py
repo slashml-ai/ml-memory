@@ -18,6 +18,7 @@ def _extract_config_kwargs(
     base_url: str | None = None,
     org_id: str | None = None,
     project_id: str | None = None,
+    run_id: str | None = None,
     agent_id: str | None = None,
     caller_agent_id: str | None = None,
     redact_policy: str | list[str] | None = None,
@@ -36,6 +37,8 @@ def _extract_config_kwargs(
             org_id = cfg.get("org_id") or cfg.get("orgId")
         if project_id is None:
             project_id = cfg.get("project_id") or cfg.get("projectId")
+        if run_id is None:
+            run_id = cfg.get("run_id") or cfg.get("runId")
         if agent_id is None:
             agent_id = (
                 caller_agent_id
@@ -61,6 +64,7 @@ def _extract_config_kwargs(
         "base_url": base_url,
         "org_id": org_id,
         "project_id": project_id,
+        "run_id": run_id,
         "agent_id": agent_id,
         "caller_agent_id": caller_agent_id,
         "redact_policy": redact_policy,
@@ -83,6 +87,7 @@ class Memory(MemoryClient):
         base_url: str | None = None,
         org_id: str | None = None,
         project_id: str | None = None,
+        run_id: str | None = None,
         agent_id: str | None = None,
         caller_agent_id: str | None = None,
         redact_policy: str | list[str] | None = None,
@@ -99,6 +104,7 @@ class Memory(MemoryClient):
             base_url=base_url,
             org_id=org_id,
             project_id=project_id,
+            run_id=run_id,
             agent_id=agent_id,
             caller_agent_id=caller_agent_id,
             redact_policy=redact_policy,
@@ -130,6 +136,7 @@ class AsyncMemory(AsyncMemoryClient):
         base_url: str | None = None,
         org_id: str | None = None,
         project_id: str | None = None,
+        run_id: str | None = None,
         agent_id: str | None = None,
         caller_agent_id: str | None = None,
         redact_policy: str | list[str] | None = None,
@@ -146,6 +153,7 @@ class AsyncMemory(AsyncMemoryClient):
             base_url=base_url,
             org_id=org_id,
             project_id=project_id,
+            run_id=run_id,
             agent_id=agent_id,
             caller_agent_id=caller_agent_id,
             redact_policy=redact_policy,

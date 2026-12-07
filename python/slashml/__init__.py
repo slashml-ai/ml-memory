@@ -15,14 +15,24 @@ from slashml.client import (
 )
 from slashml.compat import AsyncMemory, Memory
 from slashml.integrations import (
+    SlashMLAgentHooks,
     SlashMLChatMessageHistory,
     SlashMLCrewAIMemory,
+    SlashMLCrewGuard,
+    SlashMLGuardedToolNode,
+    SlashMLGuardrailOutput,
     SlashMLLangChainRetriever,
     SlashMLLangChainVectorStore,
     SlashMLLangGraphCheckpointer,
     SlashMLLangGraphStore,
     SlashMLLlamaIndexRetriever,
     SlashMLLlamaIndexVectorStore,
+    SlashMLPromptHook,
+    SlashMLToolBlockedError,
+    guard_callable,
+    guard_tools,
+    slashml_tool_guardrail,
+    slashml_tool_output_guardrail,
 )
 from slashml.mcp_server import (
     SlashMLMCPServer,
@@ -36,7 +46,7 @@ from slashml.repo_indexer import (
     search_code_by_behavior,
 )
 
-__version__ = "1.0.14"
+__version__ = "1.2.0"
 __all__ = [
     "AsyncMemory",
     "AsyncMemoryClient",
@@ -47,9 +57,13 @@ __all__ = [
     "MemoryClient",
     "RepositoryIndexer",
     "SlashMLAPIError",
+    "SlashMLAgentHooks",
     "SlashMLChatMessageHistory",
     "SlashMLClient",
     "SlashMLCrewAIMemory",
+    "SlashMLCrewGuard",
+    "SlashMLGuardedToolNode",
+    "SlashMLGuardrailOutput",
     "SlashMLLangChainRetriever",
     "SlashMLLangChainVectorStore",
     "SlashMLLangGraphCheckpointer",
@@ -58,10 +72,16 @@ __all__ = [
     "SlashMLLlamaIndexVectorStore",
     "SlashMLMCPServer",
     "SlashMLMemory",
+    "SlashMLPromptHook",
+    "SlashMLToolBlockedError",
     "__version__",
     "find_bug_candidates",
+    "guard_callable",
+    "guard_tools",
     "install_ambient_hooks",
     "remap_memory_file_references",
     "run_ambient_hook_mode",
     "search_code_by_behavior",
+    "slashml_tool_guardrail",
+    "slashml_tool_output_guardrail",
 ]
